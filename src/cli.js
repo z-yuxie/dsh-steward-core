@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
-import { StewardStore } from './store.js'
+import { StewardStore, resolveWorkspaceScope } from './store.js'
 import { recallMemories } from './retrieval.js'
 import { stripAuthorBias } from './blind-review.js'
 
@@ -68,11 +68,21 @@ function checkEvalGate(evalPath, entry, requireEval) {
   return { ok: false, reason: 'Eval file must specify passed: true or candidateScore >= baselineScore' }
 }
 
+/** @param {Record<string, string | boolean>} flags @param {string} fallback */
+function resolveCliScope(flags, fallback) {
+  const explicit = str(flags, 'scope').trim()
+  if (explicit) return explicit
+  const cwd = str(flags, 'cwd').trim()
+  if (cwd) return resolveWorkspaceScope(cwd).scope
+  return fallback
+}
+
 const USAGE = [
   'Usage: steward-core [--db <path>] <command> [options]',
-  '  status | search <query> | import-skills <dir> | sleep | pending',
-  '  approve <id> [--eval <json>] [--require-eval] [--force] | reject <id> | supersede <oldId> --title --content',
-  '  add-digest --scope --period --summary | review --goal [--diff-file|--git-diff] [--rubric] [--raw-file]',
+  '  scope [--cwd <path>] | status | search <query> [--scope s | --cwd p] | import-skills <dir> [--scope s | --cwd p]',
+  '  sleep | pending [--scope s | --cwd p] | approve <id> [--eval <json>] [--require-eval] [--force] | reject <id>',
+  '  supersede <oldId> --title --content [--scope s | --cwd p] | add-digest [--scope s | --cwd p] --period --summary',
+  '  review --goal [--diff-file|--git-diff] [--rubric] [--raw-file]',
 ].join('\n')
 
 /** @param {string[]} argv */
@@ -98,6 +108,12 @@ export function main(argv) {
     return 0
   }
 
+  if (cmd === 'scope') {
+    const cwd = path.resolve(str(flags, 'cwd') || process.cwd())
+    printJson({ cwd, ...resolveWorkspaceScope(cwd) })
+    return 0
+  }
+
   const dbPath = str(flags, 'db') || defaultDbPath()
   const store = new StewardStore(dbPath)
   try {
@@ -108,8 +124,10 @@ export function main(argv) {
       case 'search': {
         const query = positional.slice(1).join(' ').trim()
         if (!query) throw new Error('search requires a query')
+        const targetScope = resolveCliScope(flags, 'global')
         printJson(recallMemories(store, query, {
-          scope: str(flags, 'scope', 'global'),
+          scope: targetScope,
+          scopes: targetScope === 'global' ? ['global'] : [targetScope, 'global'],
           topK: Math.max(1, Math.trunc(num(flags, 'top-k', 5))),
           includeStale: Boolean(flags['include-stale']),
           recordHits: false,
@@ -121,14 +139,15 @@ export function main(argv) {
         const status = str(flags, 'status', 'active')
         if (!dirPath) throw new Error('import-skills requires a directory path')
         if (status !== 'active' && status !== 'candidate') throw new Error(`Invalid --status: ${status}`)
-        printJson(store.importSkillsFromDir(dirPath, { scope: str(flags, 'scope', 'global'), status }))
+        printJson(store.importSkillsFromDir(dirPath, { scope: resolveCliScope(flags, 'global'), status }))
         return 0
       }
       case 'sleep':
         printJson(store.sleepMaintenance({ daysStale: num(flags, 'days-stale', 30), daysArchive: num(flags, 'days-archive', 90) }))
         return 0
       case 'pending': {
-        const entries = store.listEntries({ status: 'candidate', scope: str(flags, 'scope') || undefined, limit: Math.max(1, Math.trunc(num(flags, 'limit', 100))) })
+        const scope = resolveCliScope(flags, '') || undefined
+        const entries = store.listEntries({ status: 'candidate', scope, limit: Math.max(1, Math.trunc(num(flags, 'limit', 100))) })
         printJson({ count: entries.length, entries })
         return 0
       }
@@ -171,9 +190,12 @@ export function main(argv) {
       case 'supersede': {
         const [oldId, title, content] = [positional[1], str(flags, 'title'), str(flags, 'content')]
         if (!oldId || !title || !content) throw new Error('supersede requires <oldId> --title "..." --content "..."')
+        const oldEntry = store.getEntry(oldId)
+        if (!oldEntry) throw new Error(`Entry not found: ${oldId}`)
+        const targetScope = resolveCliScope(flags, oldEntry.scope)
         printJson(store.supersedeEntry(oldId, {
-          kind: str(flags, 'kind', 'rule'),
-          scope: str(flags, 'scope', 'global'),
+          kind: str(flags, 'kind', oldEntry.kind),
+          scope: targetScope,
           title,
           content,
           tags: splitList(str(flags, 'tags')),
@@ -183,7 +205,7 @@ export function main(argv) {
       case 'add-digest': {
         const [period, summary] = [str(flags, 'period'), str(flags, 'summary')]
         if (!period || !summary) throw new Error('add-digest requires --period and --summary')
-        printJson(store.addDigest({ scope: str(flags, 'scope', 'global'), period, summary }))
+        printJson(store.addDigest({ scope: resolveCliScope(flags, 'global'), period, summary }))
         return 0
       }
       default:

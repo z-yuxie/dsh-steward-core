@@ -1,9 +1,8 @@
 // @ts-check
 import { randomUUID } from 'node:crypto'
-import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { StewardStore, contentSha256 } from './store.js'
+import { StewardStore, contentSha256, resolveWorkspaceScope } from './store.js'
 import { recallMemories, formatStableSkeleton, formatTurnRecall } from './retrieval.js'
 import {
   stripAuthorBias,
@@ -15,10 +14,8 @@ import {
 export const name = 'steward-core'
 export const inject = ['agents', 'systemPrompt', 'tools']
 
-const RECALL_SECTION_NAME = 'steward-core:recall'
+const RECALL_SOURCE_KIND = 'steward-core:recall'
 const DEFAULT_REVIEWER_PRESET = 'steward-blind-reviewer'
-const INTRO_INITIAL = 'The following information describes your current session:'
-const INTRO_REPLACE = 'The following information describes your current session. It replaces earlier versions of this context, including any retained in conversation summaries.'
 
 export function resolveDefaultDbPath() {
   if (process.env.DSH_STEWARD_DB) return process.env.DSH_STEWARD_DB
@@ -32,28 +29,16 @@ function normalizeConfig(raw) {
   const str = (v, fb) => (typeof v === 'string' && v.trim() ? v.trim() : fb)
   return {
     dbPath: str(cfg.dbPath, resolveDefaultDbPath()),
-    defaultScope: str(cfg.defaultScope, 'global'),
     skeletonMaxTokens: clamp(cfg.skeletonMaxTokens, 128, 4000, 800),
     recallTopK: clamp(cfg.recallTopK, 1, 10, 3),
     recallMaxChars: clamp(cfg.recallMaxChars, 200, 8000, 1800),
     enablePreStepRecall: cfg.enablePreStepRecall !== false,
-    capturePitfalls: cfg.capturePitfalls === true,
-    allowGlobalRead: cfg.allowGlobalRead === true,
+    allowGlobalRead: cfg.allowGlobalRead !== false,
+    allowSameFamilyAdvisory: cfg.allowSameFamilyAdvisory === true,
     reviewFinders: clamp(cfg.reviewFinders, 1, 3, 1),
     reviewerPreset: str(cfg.reviewerPreset, DEFAULT_REVIEWER_PRESET),
     reviewerModels: Array.isArray(cfg.reviewerModels) ? cfg.reviewerModels : [],
     allowedModels: Array.isArray(cfg.allowedModels) ? cfg.allowedModels : [],
-  }
-}
-
-/** @param {string} cwd */
-function findGitRoot(cwd) {
-  let current = path.resolve(cwd)
-  while (true) {
-    if (fs.existsSync(path.join(current, '.git'))) return current
-    const parent = path.dirname(current)
-    if (parent === current) return path.resolve(cwd)
-    current = parent
   }
 }
 
@@ -80,26 +65,17 @@ export function resolveAgentScope(ctx, agent, blindReviewSessions, reviewerPrese
     ? (wd?.host?.(agent.session)?.cwd ?? wd?.get?.(agent.session))
     : undefined
   const cwd = typeof cwdRaw === 'string' && cwdRaw.trim() ? cwdRaw.trim() : ''
-  if (cwd) {
-    let root = cwd
-    try {
-      root = findGitRoot(cwd)
-    } catch {
-      root = path.resolve(cwd)
-    }
-    const slashes = root.replace(/\\/g, '/').replace(/\/+$/, '')
-    const canonical = (process.platform === 'win32' || /^[A-Za-z]:\//.test(slashes))
-      ? slashes.toLowerCase()
-      : slashes
-    const base = path.posix.basename(canonical).replace(/[^a-zA-Z0-9._-]+/g, '-') || 'root'
-    const hash = contentSha256(canonical).slice(0, 8)
-    return `ws:${base}-${hash}`
-  }
+  if (cwd) return resolveWorkspaceScope(cwd).scope
   if (agentId) return `session:${agentId}`
   return null
 }
 
-/** @param {string | null} callerScope @param {{ allowGlobalRead: boolean }} config */
+/**
+ * Two-tier scope access: workspace read/write is strictly isolated to `callerScope`,
+ * while curated `global` skills/digests are read-only visible when `allowGlobalRead` is enabled.
+ * @param {string | null} callerScope
+ * @param {{ allowGlobalRead: boolean }} config
+ */
 function allowedScopesFor(callerScope, config) {
   if (!callerScope) return []
   return [callerScope, ...(config.allowGlobalRead && callerScope !== 'global' ? ['global'] : [])]
@@ -114,7 +90,7 @@ function extractText(content) {
 
 /**
  * Extract the newest genuine human user message text strictly requiring `source.kind === 'user'`.
- * Blocks `runtime-context`, `agent-instructions`, `repeat-tool-reminder`, and untagged messages.
+ * Ignores `runtime-context`, `agent-instructions`, `repeat-tool-reminder`, and recall messages.
  * @param {any[]} messages
  */
 function latestHumanUserQuery(messages) {
@@ -127,73 +103,6 @@ function latestHumanUserQuery(messages) {
     if (text) return text
   }
   return ''
-}
-
-/** @param {Array<{ name: string, text: string }>} sections @param {string} [prevText] */
-function formatRuntimeContextSnapshot(sections, prevText) {
-  const intro = typeof prevText === 'string' && prevText.includes('It replaces earlier versions of this context')
-    ? INTRO_REPLACE
-    : INTRO_INITIAL
-  const body = sections.map((s) => s.text).join('\n\n')
-    .replace(/<\/system-reminder\s*>/gi, (tag) => `<\\${tag.slice(1)}`)
-  return `<system-reminder>\n${intro}\n\n${body}\n</system-reminder>`
-}
-
-/** @param {any} session */
-function persistedRecallText(session) {
-  const events = typeof session?.snapshotEvents === 'function'
-    ? session.snapshotEvents()
-    : Array.isArray(session?.events) ? session.events : []
-  if (!Array.isArray(events)) return ''
-  for (let i = events.length - 1; i >= 0; i -= 1) {
-    const ev = events[i]
-    const msg = ev?.type === 'user/message' ? ev.data : ev
-    if (msg?.source?.kind !== 'runtime-context' || msg?.source?.form !== 'snapshot') continue
-    const sections = Array.isArray(msg.source.sections) ? msg.source.sections : []
-    const found = sections.find((s) => s?.name === RECALL_SECTION_NAME)
-    if (found && typeof found.text === 'string') return found.text
-  }
-  return ''
-}
-
-/** @param {any[]} messages */
-function decisionRecallText(messages) {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const m = messages[i]
-    if (m?.source?.kind !== 'runtime-context' || m?.source?.form !== 'snapshot') continue
-    const sections = Array.isArray(m.source.sections) ? m.source.sections : []
-    const found = sections.find((s) => s?.name === RECALL_SECTION_NAME)
-    if (found && typeof found.text === 'string') return found.text
-  }
-  return ''
-}
-
-/** @param {any[]} messages @param {string} recallText */
-function mergeRecallIntoDecisionMessages(messages, recallText) {
-  const section = { name: RECALL_SECTION_NAME, text: recallText }
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const m = messages[i]
-    if (m?.source?.kind !== 'runtime-context' || m?.source?.form !== 'snapshot' || !Array.isArray(m.source.sections)) continue
-    const nextSections = [...m.source.sections]
-    const idx = nextSections.findIndex((s) => s?.name === RECALL_SECTION_NAME)
-    if (idx >= 0) nextSections[idx] = section
-    else nextSections.push(section)
-    const updated = {
-      ...m,
-      role: 'user',
-      source: { ...m.source, kind: 'runtime-context', form: 'snapshot', sections: nextSections },
-      content: [{ type: 'text', text: formatRuntimeContextSnapshot(nextSections, extractText(m.content)) }],
-    }
-    const copy = messages.slice()
-    copy[i] = updated
-    return copy
-  }
-  return [...messages, {
-    id: randomUUID(),
-    role: 'user',
-    source: { kind: 'runtime-context', form: 'snapshot', sections: [section] },
-    content: [{ type: 'text', text: formatRuntimeContextSnapshot([section]) }],
-  }]
 }
 
 /** @param {unknown} spec */
@@ -268,12 +177,6 @@ export function apply(ctx, rawConfig = {}) {
 
     /** @type {Set<string>} */
     const blindReviewSessions = new Set()
-    /** @type {WeakMap<object, string>} */
-    const lastRecallBySession = new WeakMap()
-
-    const sessionKeyOf = (agent) => (agent?.session && typeof agent.session === 'object'
-      ? agent.session
-      : (agent && typeof agent === 'object' ? agent : null))
 
     const disposeSection = ctx.systemPrompt.section({
       name: 'steward-core:skeleton',
@@ -283,7 +186,7 @@ export function apply(ctx, rawConfig = {}) {
         try {
           const scope = resolveAgentScope(ctx, context?.agent, blindReviewSessions, config.reviewerPreset)
           if (!scope) return ''
-          return formatStableSkeleton(store, scope, config.skeletonMaxTokens)
+          return formatStableSkeleton(store, allowedScopesFor(scope, config), config.skeletonMaxTokens)
         } catch (err) {
           ctx.logger?.warn?.('[steward-core] skeleton format failed:', err)
           return ''
@@ -292,32 +195,19 @@ export function apply(ctx, rawConfig = {}) {
     })
     yield () => safeDispose(ctx, 'systemPrompt.section', disposeSection)
 
-    if (typeof ctx.systemPrompt?.context === 'function') {
-      const disposeContext = ctx.systemPrompt.context({
-        name: RECALL_SECTION_NAME,
-        order: 90,
-        interpolate: false,
-        text: (context) => {
-          const agent = context?.agent
-          const scope = resolveAgentScope(ctx, agent, blindReviewSessions, config.reviewerPreset)
-          if (!scope) return ''
-          const key = sessionKeyOf(agent)
-          return (key && lastRecallBySession.get(key)) || persistedRecallText(agent?.session) || ''
-        },
-      })
-      yield () => safeDispose(ctx, 'systemPrompt.context', disposeContext)
-    }
-
+    // Stateless single-turn recall: no WeakMap cache, no forged runtime-context, zero stickiness.
     const disposePreStep = ctx.on('agent/pre-step', async (payload, next) => {
-      // Strictly read genuine human user query from claimed payload.messages BEFORE next()
       const pMsgs = Array.isArray(payload?.messages) ? payload.messages : []
       const query = latestHumanUserQuery(pMsgs)
       const decision = await next()
-      if (!config.enablePreStepRecall || decision?.kind !== 'enter' || payload?.signal?.aborted) return decision
+      if (!config.enablePreStepRecall || decision?.kind !== 'enter' || payload?.signal?.aborted || !query) {
+        return decision
+      }
       try {
-        const agent = payload?.agent
-        const callerScope = resolveAgentScope(ctx, agent, blindReviewSessions, config.reviewerPreset)
-        if (!callerScope || !query) return decision
+        const callerScope = resolveAgentScope(ctx, payload?.agent, blindReviewSessions, config.reviewerPreset)
+        if (!callerScope) return decision
+        const dMsgs = Array.isArray(decision.messages) ? decision.messages : []
+        if (dMsgs.some((m) => m?.source?.kind === RECALL_SOURCE_KIND)) return decision
 
         const recalled = formatTurnRecall(store, query, {
           scope: callerScope,
@@ -328,44 +218,24 @@ export function apply(ctx, rawConfig = {}) {
         })
         if (!recalled.text) return decision
 
-        const dMsgs = Array.isArray(decision.messages) ? decision.messages : []
-        const key = sessionKeyOf(agent)
-        const prev = decisionRecallText(dMsgs) || persistedRecallText(agent?.session) || (key ? lastRecallBySession.get(key) : '') || ''
-        if (prev === recalled.text) return decision
-
-        if (key) lastRecallBySession.set(key, recalled.text)
         if (recalled.items.length) store.recordHit(recalled.items.map((r) => r.entry.id))
-        return {
-          ...decision,
-          messages: mergeRecallIntoDecisionMessages(dMsgs, recalled.text),
+        const recallMsg = {
+          id: randomUUID(),
+          role: 'user',
+          source: { kind: RECALL_SOURCE_KIND, form: 'recall' },
+          content: [{ type: 'text', text: recalled.text }],
         }
+        const lastClaimedIdx = dMsgs.findLastIndex((m) => pMsgs.includes(m))
+        const messages = lastClaimedIdx >= 0
+          ? dMsgs.toSpliced(lastClaimedIdx + 1, 0, recallMsg)
+          : [...dMsgs, recallMsg]
+        return { ...decision, messages }
       } catch (err) {
         ctx.logger?.warn?.('[steward-core] pre-step recall skipped:', err)
         return decision
       }
     })
     yield () => safeDispose(ctx, 'agent/pre-step', disposePreStep)
-
-    const disposeToolResult = ctx.on('tools/result', (exec, result) => {
-      if (!config.capturePitfalls || !result || result.isError !== true) return
-      const toolName = typeof exec?.name === 'string' ? exec.name : 'unknown'
-      if (toolName.startsWith('steward_')) return
-      const callerScope = resolveAgentScope(ctx, exec?.agent, blindReviewSessions, config.reviewerPreset)
-      if (!callerScope) return
-      try {
-        const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {}
-        const hint = typeof args.command === 'string' ? args.command : typeof args.path === 'string' ? args.path : ''
-        store.recordToolPitfall({
-          command: hint ? `${toolName}: ${hint}`.slice(0, 240) : toolName,
-          errorText: String(result.error?.message || result.error?.info?.code || result.error?.code || extractText(result.content) || 'tool execution failed'),
-          scope: callerScope,
-          sourceRef: exec?.callId ? `tool:${exec.callId}` : `tool:${toolName}`,
-        })
-      } catch (err) {
-        ctx.logger?.warn?.('[steward-core] pitfall capture skipped:', err)
-      }
-    })
-    yield () => safeDispose(ctx, 'tools/result', disposeToolResult)
 
     const tools = [
       {
@@ -385,19 +255,19 @@ export function apply(ctx, rawConfig = {}) {
         async execute(args, exec) {
           const callerScope = resolveAgentScope(ctx, exec?.agent, blindReviewSessions, config.reviewerPreset)
           if (!callerScope) {
-            return { results: [], degradedLevel: 'L0', tagEnergies: 0, denied: true, reason: 'unable to resolve caller scope' }
+            return { results: [], degradedLevel: 'none', tagEnergies: 0, denied: true, reason: 'unable to resolve caller scope' }
           }
           const allowed = allowedScopesFor(callerScope, config)
-          const requested = typeof args?.scope === 'string' && args.scope.trim() ? args.scope.trim() : ''
-          if (requested && !allowed.includes(requested)) {
-            return { results: [], degradedLevel: 'L0', tagEnergies: 0, denied: true, reason: 'cross-scope access denied' }
+          const requestedScope = typeof args?.scope === 'string' && args.scope.trim() ? args.scope.trim() : ''
+          if (requestedScope && !allowed.includes(requestedScope)) {
+            return { results: [], degradedLevel: 'none', tagEnergies: 0, denied: true, reason: 'cross-scope access denied' }
           }
-          const queryScopes = requested ? [requested] : allowed
-          const out = recallMemories(store, String(args?.query ?? ''), {
-            scope: queryScopes[0],
-            scopes: queryScopes,
-            topK: Number.isInteger(args?.topK) ? Math.max(1, Math.min(20, args.topK)) : 5,
-            includeStale: args?.includeStale === true,
+          const topK = Number.isFinite(Number(args?.topK)) ? Math.max(1, Math.min(20, Math.trunc(Number(args.topK)))) : 5
+          const out = recallMemories(store, String(args.query), {
+            scope: requestedScope || callerScope,
+            scopes: requestedScope ? [requestedScope] : allowed,
+            topK,
+            includeStale: Boolean(args.includeStale),
             recordHits: true,
           })
           return { ...out, results: out.results.map((r) => ({ ...r, entry: toJsonEntry(r.entry) })) }
@@ -406,7 +276,7 @@ export function apply(ctx, rawConfig = {}) {
       {
         name: 'steward_load',
         deferLoading: true,
-        description: 'Load a single full memory or skill entry by id.',
+        description: 'Load one full steward memory or skill entry by id.',
         parameters: {
           type: 'object', additionalProperties: false, required: ['id'],
           properties: { id: { type: 'string' } },
@@ -414,18 +284,22 @@ export function apply(ctx, rawConfig = {}) {
         output: { schema: { type: 'object' }, render: renderJson },
         async execute(args, exec) {
           const callerScope = resolveAgentScope(ctx, exec?.agent, blindReviewSessions, config.reviewerPreset)
-          if (!callerScope) return { found: false, entry: null, denied: true, reason: 'unable to resolve caller scope' }
-          const entry = store.getEntry(String(args?.id ?? ''))
+          if (!callerScope) {
+            return { found: false, entry: null, denied: true, reason: 'unable to resolve caller scope' }
+          }
+          const entry = store.getEntry(String(args.id))
           if (!entry) return { found: false, entry: null }
           const allowed = allowedScopesFor(callerScope, config)
-          if (!allowed.includes(entry.scope)) return { found: false, entry: null, denied: true, reason: 'cross-scope access denied' }
+          if (!allowed.includes(entry.scope)) {
+            return { found: false, entry: null, denied: true, reason: 'cross-scope access denied' }
+          }
           return { found: true, entry: toJsonEntry(entry) }
         },
       },
       {
         name: 'steward_propose',
         deferLoading: true,
-        description: 'Propose a memory candidate for offline review. Rejects direct active writes.',
+        description: 'Propose a workspace-scoped memory candidate for offline review. Rejects direct active and global writes.',
         parameters: {
           type: 'object', additionalProperties: false, required: ['kind', 'title', 'content'],
           properties: {
@@ -475,7 +349,7 @@ export function apply(ctx, rawConfig = {}) {
       {
         name: 'steward_blind_review',
         deferLoading: true,
-        description: 'Run isolated bias-stripped blind review via read-only spawn subagents, or return sanitized packet.',
+        description: 'Run isolated bias-stripped advisory blind review via read-only spawn subagents, or return sanitized packet.',
         parameters: {
           type: 'object', additionalProperties: false, required: ['goal', 'artifactsOrDiff'],
           properties: {
@@ -484,7 +358,6 @@ export function apply(ctx, rawConfig = {}) {
             rubric: { type: 'array', items: { type: 'string' } },
             deterministicChecks: { type: 'array', items: { type: 'string' } },
             finders: { type: 'integer' },
-            allowSameFamily: { type: 'boolean' },
           },
         },
         output: { schema: { type: 'object' }, render: renderJson },
@@ -530,12 +403,12 @@ export function apply(ctx, rawConfig = {}) {
           let crossFamily = crossFamilyPool.length > 0
           let advisoryOnly = false
           if (crossFamilyPool.length === 0) {
-            if (args?.allowSameFamily !== true) {
+            if (!config.allowSameFamilyAdvisory) {
               return {
                 verdict: 'INCONCLUSIVE',
                 crossFamily: false,
                 parentFamily,
-                reason: 'no cross-family reviewerModel configured; configure reviewerModels or pass allowSameFamily: true for advisory-only review',
+                reason: 'no cross-family reviewerModel configured; configure reviewerModels or enable host config allowSameFamilyAdvisory: true for ADVISORY_PASS',
               }
             }
             if (allowSet.size > 0 && allowedPool.length === 0) {
@@ -563,8 +436,10 @@ export function apply(ctx, rawConfig = {}) {
             finders: args?.finders ?? config.reviewFinders,
             modelChoices: chosenModels,
           })
+          const verdict = advisoryOnly && result.verdict === 'PASS' ? 'ADVISORY_PASS' : result.verdict
           return {
             ...result,
+            verdict,
             crossFamily,
             advisoryOnly,
             parentFamily,

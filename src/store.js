@@ -1,7 +1,7 @@
 // @ts-check
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
-import { basename, dirname, extname, join } from 'node:path';
+import { basename, dirname, extname, join, posix, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ENTRY_KINDS, ENTRY_STATUSES, IMMUNE_DECAY_KINDS, MAX_TAGS_PER_ENTRY } from './types.js';
 
@@ -35,6 +35,40 @@ export function redactSecrets(text) {
     .replace(/((?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?))=)(?:"[^"]*"|'[^']*'|\S+)/g, '$1[REDACTED]')
     .replace(/(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})/g, '[REDACTED]')
     .replace(/(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED]');
+}
+
+/** @param {string} dirPath @returns {string} */
+function findGitRoot(dirPath) {
+  let current = resolve(dirPath);
+  while (true) {
+    if (existsSync(join(current, '.git'))) return current;
+    const parent = dirname(current);
+    if (parent === current) return resolve(dirPath);
+    current = parent;
+  }
+}
+
+/**
+ * Single source of truth for workspace scope derivation shared by Host and CLI.
+ * Walks up to the nearest `.git` root (or uses the directory itself) and canonicalizes
+ * Windows drive/path casing so Host and CLI always compute identical scope IDs.
+ * @param {string} dirPath
+ * @returns {{ scope: string, root: string }}
+ */
+export function resolveWorkspaceScope(dirPath) {
+  let root = resolve(String(dirPath ?? process.cwd()));
+  try {
+    root = findGitRoot(root);
+  } catch {
+    root = resolve(String(dirPath ?? process.cwd()));
+  }
+  const slashes = root.replace(/\\/g, '/').replace(/\/+$/, '');
+  const canonical = (process.platform === 'win32' || /^[A-Za-z]:\//.test(slashes))
+    ? slashes.toLowerCase()
+    : slashes;
+  const base = posix.basename(canonical).replace(/[^a-zA-Z0-9._-]+/g, '-') || 'root';
+  const hash = contentSha256(canonical).slice(0, 8);
+  return { scope: `ws:${base}-${hash}`, root: canonical };
 }
 
 /** @param {string | string[]} scopeOrScopes @returns {string[]} */
@@ -472,9 +506,13 @@ export class StewardStore {
   }
 
   /** @param {string} [scope] @param {number} [limit] @returns {import('./types.js').TimelineDigest[]} */
-  listDigests(scope = 'global', limit = 16) {
+  /** @param {string | string[]} [scopeOrScopes] @param {number} [limit] */
+  listDigests(scopeOrScopes = 'global', limit = 16) {
+    const scopes = normalizeScopes(scopeOrScopes);
+    if (!scopes.length) return [];
+    const ph = scopes.map(() => '?').join(',');
     return /** @type {Array<Record<string, any>>} */ (
-      this._db().prepare('SELECT * FROM timeline_digests WHERE scope=? ORDER BY period DESC LIMIT ?').all(scope, Math.max(1, Number(limit) || 16))
+      this._db().prepare(`SELECT * FROM timeline_digests WHERE scope IN (${ph}) ORDER BY period DESC, scope ASC LIMIT ?`).all(...scopes, Math.max(1, Number(limit) || 16))
     ).map((r) => ({ id: r.id, scope: r.scope, period: r.period, summary: r.summary, createdAt: Number(r.created_at), updatedAt: Number(r.updated_at) }));
   }
 

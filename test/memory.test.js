@@ -660,6 +660,12 @@ test('redactSecrets and recordToolPitfall strip credentials before normalization
       assert.ok(entry.content.includes('[REDACTED]'));
     }
 
+    // JWT spanning past the 240-char summary boundary must be redacted BEFORE slicing
+    const longCmd = `curl ${'a'.repeat(210)} --token ${jwt}`;
+    const boundary = store.recordToolPitfall({ command: longCmd, errorText: 'HTTP 401', scope: 'boundary-sec' });
+    assert.ok(!`${boundary.entry.title}\n${boundary.entry.content}`.includes('eyJ'));
+    assert.ok(boundary.entry.content.includes('[REDACTED]'));
+
     // Same redacted signature must dedup cleanly across different raw secrets
     const p1 = store.recordToolPitfall({
       command: 'curl --token secret_one_111',

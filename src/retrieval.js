@@ -261,10 +261,10 @@ export function recallMemories(store, query, options = {}) {
   return { results: selected, degradedLevel, tagEnergies: energyField.size };
 }
 
-/** @param {import('./store.js').StewardStore} store @param {string} [scope] @param {number} [maxTokens] */
-export function formatStableSkeleton(store, scope = 'global', maxTokens = 800) {
+/** @param {import('./store.js').StewardStore} store @param {string | string[]} [scopeOrScopes] @param {number} [maxTokens] */
+export function formatStableSkeleton(store, scopeOrScopes = 'global', maxTokens = 800) {
   const maxChars = Math.max(0, Math.floor(maxTokens * 4));
-  const digests = store.listDigests(scope, 100).slice().sort((a, b) => a.period.localeCompare(b.period));
+  const digests = store.listDigests(scopeOrScopes, 100).slice().sort((a, b) => a.period.localeCompare(b.period));
   const header = '[Steward Timeline]';
   const prefixLines = [MEMORY_OPEN_TAG, MEMORY_TRUST_NOTICE, header];
   const prefix = prefixLines.join('\n');

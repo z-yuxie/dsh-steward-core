@@ -559,9 +559,11 @@ export function createDshSubagentRunner(
       ...(agentOptions ? { agentOptions } : {}),
     }
     const activation = await subagents.startActivation(spec)
-    const childId = typeof activation?.agentId === 'string'
-      ? activation.agentId
-      : typeof activation?.agent?.id === 'string' ? activation.agent.id : ''
+    const childId = typeof activation?.childId === 'string' && activation.childId
+      ? activation.childId
+      : typeof activation?.agentId === 'string' && activation.agentId
+        ? activation.agentId
+        : typeof activation?.agent?.id === 'string' ? activation.agent.id : ''
     if (childId) onActivationStart?.(childId)
     try {
       const res = await activation.result

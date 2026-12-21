@@ -441,7 +441,8 @@ test('createDshSubagentRunner enforces provider=spawn, non-empty agentPreset, st
       async startActivation(spec) {
         specs.push(spec)
         return {
-          agentId: 'child-1',
+          childId: 'child-1',
+          name: 'steward-blind-review:finder',
           result: Promise.resolve({ structured: { findings: [] }, output: [], stopReason: 'completed' }),
           async dispose() { disposed += 1 },
         }
@@ -496,28 +497,31 @@ test('Host plugin entry: safe defaults, scope boundary, cross-family gating, pre
 
   try {
     assert.equal(ctx.getSections().has('steward-core:skeleton'), true)
-    assert.equal(ctx.getContexts().has('steward-core:recall'), true)
+    assert.equal(ctx.getContexts().has('steward-core:recall'), false)
     assert.equal(ctx.getTools().size, 4)
     for (const tool of ctx.getTools().values()) assert.equal(tool.deferLoading, true)
 
     assert.equal(ctx.getSections().get('steward-core:skeleton').text({ agent: agentA }), '')
 
-    // Default capturePitfalls is FALSE
+    // Foreground tools/result pitfall capture was intentionally removed in v0.2.1
     ctx.emit('tools/result', { name: 'bash', callId: 'c1', agent: agentA, arguments: { command: 'node bad.js' } }, { isError: true, error: { message: 'boom' }, content: [] })
     const pendingDefault = JSON.parse(execFileSync(process.execPath, [CLI_PATH, '--db', dbPath, 'pending'], { encoding: 'utf8' }))
     assert.equal(pendingDefault.count, 0)
 
-    // Tool schemas omit unsupported minimum/maximum
+    // Tool schemas omit unsupported minimum/maximum AND disallow model self-waiver allowSameFamily
     assert.equal('minimum' in ctx.getTools().get('steward_search').parameters.properties.topK, false)
     assert.equal('maximum' in ctx.getTools().get('steward_search').parameters.properties.topK, false)
     assert.equal('minimum' in ctx.getTools().get('steward_blind_review').parameters.properties.finders, false)
     assert.equal('maximum' in ctx.getTools().get('steward_blind_review').parameters.properties.finders, false)
+    assert.equal('allowSameFamily' in ctx.getTools().get('steward_blind_review').parameters.properties, false)
 
-    // steward_propose rejects status:'active' and cross-scope writes
+    // steward_propose rejects status:'active', 'global', and cross-scope writes
     const propose = ctx.getTools().get('steward_propose')
     await assert.rejects(() => propose.execute({ kind: 'rule', title: 'Bad', content: 'No', status: 'active' }, { agent: agentA }), /candidate/)
     const crossWrite = await propose.execute({ kind: 'rule', title: 'X', content: 'Y', scope: 'other-project' }, { agent: agentA })
     assert.equal(crossWrite.denied, true)
+    const globalWrite = await propose.execute({ kind: 'rule', title: 'G', content: 'No global write', scope: 'global' }, { agent: agentA })
+    assert.equal(globalWrite.denied, true)
 
     const proposed = await propose.execute({ kind: 'rule', title: 'Use WAL mode', content: 'Always enable SQLite WAL journal mode', tags: ['sqlite', 'wal'] }, { agent: agentA })
     assert.equal(proposed.entry.status, 'candidate')
@@ -533,6 +537,7 @@ test('Host plugin entry: safe defaults, scope boundary, cross-family gating, pre
       tags: ['tampered'],
     }, { agent: agentA })
     assert.equal(reProposed.deduplicated, true)
+    assert.equal(reProposed.skippedMutation, true)
     assert.equal(reProposed.rejectedDowngrade, true)
     assert.equal(reProposed.entry.status, 'active')
     assert.equal(reProposed.entry.kind, 'rule')
@@ -559,6 +564,8 @@ test('Host plugin entry: safe defaults, scope boundary, cross-family gating, pre
     ctx.setService('subagents', {
       async startActivation() {
         return {
+          childId: 'child-noop',
+          name: 'steward-blind-review:finder',
           result: Promise.resolve({ structured: { findings: [] }, output: [], stopReason: 'completed' }),
           async dispose() {},
         }
@@ -571,30 +578,53 @@ test('Host plugin entry: safe defaults, scope boundary, cross-family gating, pre
     )
     assert.equal(brNoPreset.verdict, 'ERROR')
 
-    // Registered preset, NO cross-family model configured -> INCONCLUSIVE (unless allowSameFamily: true)
+    // Registered preset, NO cross-family model configured -> INCONCLUSIVE EVEN IF caller passes allowSameFamily: true
     ctx.setService('agentPresets', { has: async (id) => id === 'steward-blind-reviewer' })
     const brNoCross = await ctx.getTools().get('steward_blind_review').execute(
-      { goal: 'Check diff', artifactsOrDiff: '+const x = 1' },
+      { goal: 'Check diff', artifactsOrDiff: '+const x = 1', allowSameFamily: true },
       { agent: agentA },
     )
     assert.equal(brNoCross.verdict, 'INCONCLUSIVE')
     assert.equal(brNoCross.crossFamily, false)
 
-    const brAdvisory = await ctx.getTools().get('steward_blind_review').execute(
-      { goal: 'Check diff', artifactsOrDiff: '+const x = 1', allowSameFamily: true },
-      { agent: agentA },
-    )
-    assert.equal(brAdvisory.verdict, 'PASS')
-    assert.equal(brAdvisory.crossFamily, false)
-    assert.equal(brAdvisory.advisoryOnly, true)
-
     await ctx.dispose()
     const order = ctx.getDisposeOrder()
     assert.equal(order[0], 'tool:steward_blind_review')
-    assert.ok(order.includes('context:steward-core:recall'))
+    assert.ok(order.includes('section:steward-core:skeleton'))
     assert.equal(ctx.getTools().size, 0)
     assert.equal(ctx.getSections().size, 0)
     await ctx.dispose()
+  } finally {
+    await ctx.dispose()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('Host plugin entry: host-configured allowSameFamilyAdvisory returns ADVISORY_PASS (never PASS)', async () => {
+  const tmp = makeTempDir()
+  const dbPath = path.join(tmp, 'adv.db')
+  const ctx = createMockCordisCtx()
+  const agentA = { id: 'agent-adv', model: { current: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) } }
+  ctx.setService('agentPresets', { has: async (id) => id === 'steward-blind-reviewer' })
+  ctx.setService('subagents', {
+    async startActivation() {
+      return {
+        childId: 'child-adv',
+        name: 'steward-blind-review:finder',
+        result: Promise.resolve({ structured: { findings: [] }, output: [], stopReason: 'completed' }),
+        async dispose() {},
+      }
+    },
+  })
+  plugin.apply(ctx, { dbPath, allowSameFamilyAdvisory: true })
+  try {
+    const res = await ctx.getTools().get('steward_blind_review').execute(
+      { goal: 'Check diff', artifactsOrDiff: '+const x = 1' },
+      { agent: agentA },
+    )
+    assert.equal(res.verdict, 'ADVISORY_PASS')
+    assert.equal(res.crossFamily, false)
+    assert.equal(res.advisoryOnly, true)
   } finally {
     await ctx.dispose()
     fs.rmSync(tmp, { recursive: true, force: true })
@@ -611,6 +641,8 @@ test('Host plugin entry: cross-family reviewerModels + allowedModels allowlist',
     async startActivation(spec) {
       seenSpecs.push(spec)
       return {
+        childId: 'child-cf',
+        name: 'steward-blind-review:finder',
         result: Promise.resolve({ structured: { findings: [] }, output: [], stopReason: 'completed' }),
         async dispose() {},
       }
