@@ -1,0 +1,662 @@
+// @ts-check
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { basename, dirname, extname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { ENTRY_KINDS, ENTRY_STATUSES, IMMUNE_DECAY_KINDS, MAX_TAGS_PER_ENTRY } from './types.js';
+
+const MAX_NEIGHBORS = 24;
+const MS_DAY = 86_400_000;
+const PURE_DATE_RE = /^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{6,8})$/;
+const PURE_NUM_RE = /^\d+(?:\.\d+)?$/;
+const STOP_TAGS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'are', 'was', 'were',
+  'not', 'but', 'have', 'has', 'had', 'will', 'can', 'may', 'use', 'used',
+  'using', 'into', 'when', 'where', 'what', 'which', 'who', 'how', 'all', 'any',
+]);
+
+/** @param {string} text @returns {string} */
+export const contentSha256 = (text) => createHash('sha256').update(String(text ?? '')).digest('hex');
+
+/** @param {string} model @param {number} dim @returns {string} */
+export const computeModelSig = (model, dim) => contentSha256(`${model}:${dim}`).slice(0, 16);
+
+/** @param {string} text @returns {string} */
+export function redactSecrets(text) {
+  return String(text ?? '')
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/)[^:\s/@?#]+:[^\s/?#"')]+@/gi, '$1[REDACTED]@')
+    .replace(/(^|[\s"'`,;{[(])((?:proxy-)?authorization\s*:\s*(?:(?:bearer|basic|token)\s+)?)(?:\[REDACTED\]|"[^"]*"|'[^']*'|[^\s"'`,;)}\]]+)/gi, '$1$2[REDACTED]')
+    .replace(/(\bBearer\s+)(?!\[REDACTED\])(?:(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/-]{4,}=*|[A-Za-z0-9._~+/-]{16,}=*)/gi, '$1[REDACTED]')
+    .replace(/(^|[\s"'`,;{[(])(x-api-key\s*:\s*)(?:\[REDACTED\]|"[^"]*"|'[^']*'|[^\s"'`,;)}\]]+)/gi, '$1$2[REDACTED]')
+    .replace(/(^|[\s"'`,;{[(])((?:set-)?cookie\s*:\s*)(?:[^\r\n"'`}]+)/gi, '$1$2[REDACTED]')
+    .replace(/([?&](?:token|access_token|api[_-]?key|key|secret|password|passwd|auth|signature)=)[^&\s"'`]+/gi, '$1[REDACTED]')
+    .replace(/(--(?:token|api-key|apikey|secret|password|passwd|auth|bearer|client-secret)(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)/gi, '$1[REDACTED]')
+    .replace(/((?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?))=)(?:"[^"]*"|'[^']*'|\S+)/g, '$1[REDACTED]')
+    .replace(/(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})/g, '[REDACTED]')
+    .replace(/(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED]');
+}
+
+/** @param {string | string[]} scopeOrScopes @returns {string[]} */
+function normalizeScopes(scopeOrScopes) {
+  const list = Array.isArray(scopeOrScopes) ? scopeOrScopes : [scopeOrScopes];
+  return Array.from(new Set(list.map((s) => String(s ?? '').trim()).filter(Boolean)));
+}
+
+/** @param {string} command @param {string} errorText @returns {{ signature: string, summary: string }} */
+export function normalizeErrorSignature(command, errorText) {
+  const clean = (s) => redactSecrets(s)
+    .replace(/file:\/\/\/(?:[A-Za-z]:)?[^\s'",;)\]}]+?(?=:\d+:\d+\b|[\s'",;)\]}]|$)/gi, '<PATH>')
+    .replace(/(?<![A-Za-z])[A-Za-z]:[\\/](?:[^\\/:*?"<>|\r\n]+[\\/])*[^\\/:*?"<>|\s'",;)\]}]+/g, '<PATH>')
+    .replace(/(?<![:\w])\/(?:[\w.-]+\/)+[\w.-]+/g, '<PATH>')
+    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g, '<TS>')
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<UUID>')
+    .replace(/0x[0-9a-fA-F]+/g, '<HEX>')
+    .replace(/:\d+:\d+\b/g, ':<LINE>:<COL>')
+    .replace(/\bline\s+\d+\b/gi, 'line <N>')
+    .replace(/\b(?:col|column)\s+\d+\b/gi, 'col <N>')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:ms|us|ns|s)\b/g, '<DUR>')
+    .replace(/\bpid[=:\s]+\d+\b/gi, 'pid=<PID>')
+    .replace(/\s+/g, ' ').trim();
+  const cmd = clean(command);
+  const err = clean(errorText);
+  return {
+    signature: contentSha256(`${cmd.toLowerCase()}\n${err.toLowerCase()}`).slice(0, 16),
+    summary: (cmd ? `${cmd} -> ${err}` : err).slice(0, 240),
+  };
+}
+
+/** @param {string[] | null | undefined} rawTags @param {string} [text] @returns {string[]} */
+export function extractCleanTags(rawTags, text = '') {
+  /** @type {string[]} */
+  const out = [];
+  const seen = new Set();
+  const add = (raw) => {
+    if (out.length >= MAX_TAGS_PER_ENTRY) return;
+    const t = String(raw ?? '').trim().replace(/\s+/g, '-').toLowerCase();
+    if (!t || t.length < 2 || t.length > 48 || PURE_DATE_RE.test(t) || PURE_NUM_RE.test(t)) return;
+    if (/^[^\p{L}\p{N}]+$/u.test(t) || STOP_TAGS.has(t) || seen.has(t)) return;
+    seen.add(t);
+    out.push(t);
+  };
+  if (Array.isArray(rawTags)) rawTags.forEach(add);
+  if (text && out.length < 8) {
+    const matches = String(text).toLowerCase().match(/[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)+|[a-z]{3,24}\d*|\p{Script=Han}{2,4}/gu) || [];
+    for (const m of matches) {
+      if (out.length >= Math.min(12, MAX_TAGS_PER_ENTRY)) break;
+      add(m);
+    }
+  }
+  return out;
+}
+
+/** @param {string} text @returns {string} */
+export function cjkCodeBigrams(text) {
+  const lower = String(text ?? '').toLowerCase();
+  const tokens = new Set();
+  for (const m of lower.matchAll(/[a-z0-9][a-z0-9_.-]*/g)) {
+    const tok = m[0];
+    if (tok.length >= 2) tokens.add(tok);
+    if (/[_.-]/.test(tok)) for (const p of tok.split(/[_.-]+/)) if (p.length >= 2) tokens.add(p);
+  }
+  for (const m of lower.matchAll(/[\u4e00-\u9fff\u3400-\u4dbf]+/g)) {
+    const run = m[0];
+    if (run.length === 1) tokens.add(run);
+    else for (let i = 0; i < run.length - 1; i++) tokens.add(run.slice(i, i + 2));
+  }
+  return Array.from(tokens).join(' ');
+}
+
+/** @param {Float32Array | number[] | Uint8Array | null | undefined} emb @returns {Uint8Array | null} */
+function serializeEmbedding(emb) {
+  if (!emb) return null;
+  if (emb instanceof Float32Array) return new Uint8Array(emb.buffer.slice(emb.byteOffset, emb.byteOffset + emb.byteLength));
+  if (Array.isArray(emb)) return new Uint8Array(Float32Array.from(emb).buffer);
+  return emb instanceof Uint8Array ? new Uint8Array(emb) : null;
+}
+
+/** @param {unknown} blob @returns {Float32Array | null} */
+export function deserializeEmbedding(blob) {
+  if (!(blob instanceof Uint8Array) || blob.byteLength === 0 || blob.byteLength % 4 !== 0) return null;
+  return new Float32Array(blob.slice().buffer, 0, blob.byteLength / 4);
+}
+
+/** @param {Float32Array} a @param {Float32Array} b @returns {number} */
+const dot = (a, b) => a.reduce((s, v, i) => s + v * b[i], 0);
+/** @param {Float32Array} a @returns {number} */
+const norm = (a) => Math.sqrt(dot(a, a));
+
+/** @param {Record<string, any>} r @param {string[]} tags @returns {import('./types.js').MemoryEntry} */
+function mapEntry(r, tags) {
+  return {
+    id: r.id, kind: r.kind, status: r.status, scope: r.scope, title: r.title, content: r.content,
+    sha256: r.sha256, tags, sourceRef: r.source_ref || '', errorSignature: r.error_signature ?? null,
+    embedding: deserializeEmbedding(r.embedding), modelSig: r.model_sig ?? null, locked: Boolean(r.locked),
+    supersedesId: r.supersedes_id ?? null, hits: Number(r.hits) || 0, lastHitAt: r.last_hit_at ?? null,
+    createdAt: Number(r.created_at), updatedAt: Number(r.updated_at),
+  };
+}
+
+/** @param {string} raw */
+function parseSkillMarkdown(raw) {
+  const text = String(raw ?? '').replace(/\r\n/g, '\n');
+  let body = text, title, description;
+  /** @type {string[]} */
+  const tags = [];
+  if (text.startsWith('---\n')) {
+    const end = text.indexOf('\n---\n', 4);
+    if (end !== -1) {
+      const fm = text.slice(4, end);
+      body = text.slice(end + 5).trim();
+      let inTags = false;
+      for (const line of fm.split('\n')) {
+        if (inTags && /^\s*-\s+/.test(line)) { tags.push(line.replace(/^\s*-\s+/, '').replace(/^['"]|['"]$/g, '').trim()); continue; }
+        inTags = false;
+        const idx = line.indexOf(':');
+        if (idx === -1) continue;
+        const key = line.slice(0, idx).trim().toLowerCase();
+        const val = line.slice(idx + 1).trim();
+        if (key === 'name' && val) title = val.replace(/^['"]|['"]$/g, '');
+        else if (key === 'description' && val) description = val.replace(/^['"]|['"]$/g, '');
+        else if (key === 'tags') {
+          if (!val) { inTags = true; continue; }
+          for (const p of val.replace(/^\[|\]$/g, '').split(',')) if (p.trim()) tags.push(p.replace(/^['"]|['"]$/g, '').trim());
+        }
+      }
+    }
+  }
+  if (!title) title = body.match(/^#\s+(.+)$/m)?.[1]?.trim();
+  return { title, description, tags, body };
+}
+
+/** @param {string} dir @param {string[]} acc */
+function walkSkillFiles(dir, acc) {
+  for (const d of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, d.name);
+    if (d.isDirectory() && d.name !== 'node_modules' && d.name !== '.git') walkSkillFiles(full, acc);
+    else if (d.isFile() && /^(?:skill\.md|.+\.skill\.md)$/i.test(d.name)) acc.push(full);
+  }
+}
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS entries (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'global',
+  title TEXT NOT NULL, content TEXT NOT NULL, search_text TEXT NOT NULL, sha256 TEXT NOT NULL,
+  source_ref TEXT NOT NULL DEFAULT '', error_signature TEXT, embedding BLOB, model_sig TEXT,
+  locked INTEGER NOT NULL DEFAULT 0, supersedes_id TEXT, hits INTEGER NOT NULL DEFAULT 0,
+  last_hit_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(scope, sha256)
+);
+CREATE INDEX IF NOT EXISTS idx_entries_scope_status ON entries(scope, status);
+CREATE INDEX IF NOT EXISTS idx_entries_error_sig ON entries(scope, error_signature);
+CREATE INDEX IF NOT EXISTS idx_entries_kind ON entries(kind);
+CREATE INDEX IF NOT EXISTS idx_entries_model_sig ON entries(model_sig);
+CREATE TABLE IF NOT EXISTS tags (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, df INTEGER NOT NULL DEFAULT 0,
+  intrinsic_residual REAL NOT NULL DEFAULT 1.0, centroid BLOB, centroid_model_sig TEXT, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS entry_tags (
+  entry_id TEXT NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+  tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+  pos INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (entry_id, tag_id)
+);
+CREATE INDEX IF NOT EXISTS idx_entry_tags_tag ON entry_tags(tag_id);
+CREATE TABLE IF NOT EXISTS timeline_digests (
+  id TEXT PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'global', period TEXT NOT NULL,
+  summary TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(scope, period)
+);
+CREATE TABLE IF NOT EXISTS steward_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+`;
+
+export class StewardStore {
+  /** @param {string} dbPath */
+  constructor(dbPath) {
+    this.dbPath = dbPath;
+    if (dbPath !== ':memory:') mkdirSync(dirname(dbPath), { recursive: true });
+    /** @type {import('./types.js').HealthState} */
+    this.healthState = 'healthy';
+    this.ftsMode = 'unicode61';
+    this._closed = false;
+    this._txDepth = 0;
+    /** @type {DatabaseSync | null} */
+    this.db = null;
+    this._openAndInit();
+  }
+
+  _openAndInit() {
+    const db = new DatabaseSync(this.dbPath);
+    try {
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
+      db.exec(SCHEMA_SQL);
+      const existing = /** @type {{ sql: string } | undefined} */ (
+        db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='entries_fts'").get()
+      );
+      if (existing) {
+        const meta = /** @type {{ value: string } | undefined} */ (db.prepare("SELECT value FROM steward_meta WHERE key='fts_mode'").get());
+        this.ftsMode = meta?.value || (existing.sql.includes('trigram') ? 'trigram' : 'unicode61');
+      } else {
+        try {
+          db.exec("CREATE VIRTUAL TABLE entries_fts USING fts5(entry_id UNINDEXED, title, content, search_text, tokenize='trigram');");
+          this.ftsMode = 'trigram';
+        } catch {
+          db.exec("CREATE VIRTUAL TABLE entries_fts USING fts5(entry_id UNINDEXED, title, content, search_text, tokenize='unicode61');");
+          this.ftsMode = 'unicode61';
+        }
+        db.prepare("INSERT OR REPLACE INTO steward_meta (key, value) VALUES ('fts_mode', ?)").run(this.ftsMode);
+      }
+      this.db = db;
+      this._closed = false;
+    } catch (err) {
+      try { db.close(); } catch { /* ignore close error */ }
+      throw err;
+    }
+  }
+
+  /** @returns {DatabaseSync} */
+  _db() {
+    if (!this.db || this._closed) throw new Error('StewardStore is closed');
+    return this.db;
+  }
+
+  /** @template T @param {() => T} fn @returns {T} */
+  _tx(fn) {
+    const db = this._db();
+    const sp = this._txDepth > 0 ? `sp_${this._txDepth}` : null;
+    db.exec(sp ? `SAVEPOINT ${sp};` : 'BEGIN IMMEDIATE;');
+    this._txDepth++;
+    try {
+      const res = fn();
+      this._txDepth--;
+      db.exec(sp ? `RELEASE SAVEPOINT ${sp};` : 'COMMIT;');
+      return res;
+    } catch (err) {
+      this._txDepth--;
+      try { db.exec(sp ? `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};` : 'ROLLBACK;'); } catch { /* noop */ }
+      throw err;
+    }
+  }
+
+  /** @returns {import('./types.js').HealthState} */
+  checkHealth() {
+    const ok = () => {
+      const rows = /** @type {Array<{ quick_check: string }>} */ (this._db().prepare('PRAGMA quick_check').all());
+      return rows.length === 1 && rows[0].quick_check === 'ok';
+    };
+    try { if (ok()) return (this.healthState = 'healthy'); } catch { /* suspect */ }
+    this.healthState = 'suspect';
+    try {
+      if (this.dbPath !== ':memory:') {
+        try { this.db?.close(); } catch { /* noop */ }
+        this.db = null;
+        this._closed = true;
+        this._openAndInit();
+      }
+      this.healthState = 'recovering';
+      if (ok()) return (this.healthState = 'healthy');
+    } catch { /* corrupt */ }
+    return (this.healthState = 'corrupt');
+  }
+
+  /** @param {Record<string, any>} row */
+  _hydrateEntry(row) {
+    const tags = /** @type {Array<{ name: string }>} */ (
+      this._db().prepare('SELECT t.name FROM entry_tags et JOIN tags t ON t.id=et.tag_id WHERE et.entry_id=? ORDER BY et.pos').all(row.id)
+    ).map((r) => r.name);
+    return mapEntry(row, tags);
+  }
+
+  /** @param {string} id @param {string[]} tags @param {number} now @returns {boolean} */
+  _syncTags(id, tags, now) {
+    const db = this._db();
+    const prev = /** @type {Array<{ name: string }>} */ (
+      db.prepare('SELECT t.name FROM entry_tags et JOIN tags t ON t.id=et.tag_id WHERE et.entry_id=? ORDER BY et.pos').all(id)
+    ).map((r) => r.name);
+    if (prev.length === tags.length && prev.every((v, i) => v === tags[i])) return false;
+    db.prepare('DELETE FROM entry_tags WHERE entry_id=?').run(id);
+    const insT = db.prepare('INSERT OR IGNORE INTO tags (name, df, intrinsic_residual, updated_at) VALUES (?, 0, 1.0, ?)');
+    const selT = db.prepare('SELECT id FROM tags WHERE name=?');
+    const insL = db.prepare('INSERT INTO entry_tags (entry_id, tag_id, pos) VALUES (?, ?, ?)');
+    for (let i = 0; i < tags.length; i++) {
+      insT.run(tags[i], now);
+      insL.run(id, /** @type {{ id: number }} */ (selT.get(tags[i])).id, i);
+    }
+    return true;
+  }
+
+  /** @param {string} id @param {string} title @param {string} content @param {string} searchText */
+  _syncFts(id, title, content, searchText) {
+    const db = this._db();
+    db.prepare('DELETE FROM entries_fts WHERE entry_id=?').run(id);
+    db.prepare('INSERT INTO entries_fts (entry_id, title, content, search_text) VALUES (?, ?, ?, ?)').run(id, title, content, searchText);
+  }
+
+  /** @param {import('./types.js').UpsertEntryInput} input @returns {{ entry: import('./types.js').MemoryEntry, deduplicated: boolean, skippedMutation?: boolean }} */
+  upsertEntry(input) {
+    if (!ENTRY_KINDS.includes(input.kind)) throw new Error(`Invalid entry kind: ${input.kind}`);
+    const status = input.status ?? 'active';
+    if (!ENTRY_STATUSES.includes(status)) throw new Error(`Invalid entry status: ${status}`);
+    const scope = String(input.scope || 'global');
+    const title = String(input.title ?? '').trim();
+    const content = String(input.content ?? '').trim();
+    const sha256 = contentSha256(`${title}\n${content}`);
+    const tags = extractCleanTags(input.tags, `${title} ${content}`);
+    const searchText = `${title}\n${content}\n${tags.join(' ')}\n${cjkCodeBigrams(`${title} ${content} ${tags.join(' ')}`)}`;
+    const embBlob = serializeEmbedding(input.embedding);
+    const modelSig = input.modelSig ?? null;
+    const now = Date.now();
+    return this._tx(() => {
+      const db = this._db();
+      const ex = /** @type {Record<string, any> | undefined} */ (db.prepare('SELECT * FROM entries WHERE scope=? AND sha256=?').get(scope, sha256));
+      if (ex && input.preserveExistingStatus === true && (ex.status !== 'candidate' || Boolean(ex.locked))) {
+        return { entry: this._hydrateEntry(ex), deduplicated: true, skippedMutation: true };
+      }
+      let id = ex?.id ?? input.id ?? randomUUID();
+      if (ex) {
+        const protectDowngrade = status === 'candidate'
+          && (Boolean(ex.locked) || ex.status === 'active' || ex.status === 'superseded' || ex.status === 'archived');
+        const nextStatus = (input.preserveExistingStatus || input.status === undefined || protectDowngrade)
+          ? ex.status
+          : status;
+        db.prepare(`UPDATE entries SET kind=?, status=?, title=?, content=?, search_text=?, source_ref=?,
+          error_signature=?, embedding=?, model_sig=?, locked=?, supersedes_id=?, updated_at=? WHERE id=?`).run(
+          input.kind, nextStatus, title, content, searchText,
+          input.sourceRef ?? ex.source_ref, input.errorSignature !== undefined ? input.errorSignature : ex.error_signature,
+          embBlob ?? ex.embedding ?? null, embBlob ? modelSig : (ex.model_sig ?? null),
+          input.locked !== undefined ? (input.locked || ex.locked ? 1 : 0) : ex.locked,
+          input.supersedesId !== undefined ? input.supersedesId : ex.supersedes_id, now, id,
+        );
+      } else {
+        db.prepare(`INSERT INTO entries (id, kind, status, scope, title, content, search_text, sha256, source_ref,
+          error_signature, embedding, model_sig, locked, supersedes_id, hits, last_hit_at, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`).run(
+          id, input.kind, status, scope, title, content, searchText, sha256, input.sourceRef ?? '',
+          input.errorSignature ?? null, embBlob, modelSig, input.locked ? 1 : 0, input.supersedesId ?? null, now, now,
+        );
+      }
+      this._syncFts(id, title, content, searchText);
+      if (this._syncTags(id, tags, now)) {
+        db.prepare("INSERT OR REPLACE INTO steward_meta (key, value) VALUES ('residuals_dirty', '1')").run();
+      }
+      return { entry: this._hydrateEntry(/** @type {Record<string, any>} */ (db.prepare('SELECT * FROM entries WHERE id=?').get(id))), deduplicated: Boolean(ex), skippedMutation: false };
+    });
+  }
+
+  /** @param {string} id */
+  getEntry(id) {
+    const row = /** @type {Record<string, any> | undefined} */ (this._db().prepare('SELECT * FROM entries WHERE id=?').get(id));
+    return row ? this._hydrateEntry(row) : null;
+  }
+
+  /** @param {string} scope @param {string} sha256 @returns {import('./types.js').MemoryEntry | null} */
+  getEntryBySha(scope, sha256) {
+    const row = /** @type {Record<string, any> | undefined} */ (
+      this._db().prepare('SELECT * FROM entries WHERE scope=? AND sha256=?').get(String(scope || 'global'), String(sha256 ?? ''))
+    );
+    return row ? this._hydrateEntry(row) : null;
+  }
+
+  /** @param {{ status?: import('./types.js').EntryStatus, kind?: import('./types.js').EntryKind, scope?: string, limit?: number }} [opts] */
+  listEntries({ status, kind, scope, limit = 100 } = {}) {
+    const conds = [], params = [];
+    if (status) { conds.push('status=?'); params.push(status); }
+    if (kind) { conds.push('kind=?'); params.push(kind); }
+    if (scope) { conds.push('scope=?'); params.push(scope); }
+    params.push(Math.max(1, Number(limit) || 100));
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    return /** @type {Array<Record<string, any>>} */ (this._db().prepare(`SELECT * FROM entries ${where} ORDER BY updated_at DESC LIMIT ?`).all(...params))
+      .map((r) => this._hydrateEntry(r));
+  }
+
+  /** @param {string[]} ids */
+  recordHit(ids) {
+    if (!Array.isArray(ids) || !ids.length) return;
+    const now = Date.now();
+    const stmt = this._db().prepare('UPDATE entries SET hits=hits+1, last_hit_at=? WHERE id=?');
+    this._tx(() => { for (const id of ids) stmt.run(now, id); });
+  }
+
+  /** @param {{ command: string, errorText: string, scope?: string, sourceRef?: string }} input */
+  recordToolPitfall({ command, errorText, scope = 'global', sourceRef = '' }) {
+    const safeCommand = redactSecrets(command);
+    const safeErrorText = redactSecrets(errorText);
+    const { signature, summary } = normalizeErrorSignature(safeCommand, safeErrorText);
+    const now = Date.now();
+    return this._tx(() => {
+      const db = this._db();
+      const ex = /** @type {Record<string, any> | undefined} */ (
+        db.prepare("SELECT * FROM entries WHERE scope=? AND kind='pitfall' AND error_signature=? ORDER BY updated_at DESC LIMIT 1").get(scope, signature)
+      );
+      if (ex) {
+        db.prepare('UPDATE entries SET hits=hits+1, last_hit_at=?, updated_at=? WHERE id=?').run(now, now, ex.id);
+        return { entry: this._hydrateEntry(/** @type {Record<string, any>} */ (db.prepare('SELECT * FROM entries WHERE id=?').get(ex.id))), created: false };
+      }
+      const { entry } = this.upsertEntry({
+        kind: 'pitfall', status: 'candidate', scope, title: summary.slice(0, 80) || 'Tool pitfall',
+        content: summary, tags: extractCleanTags(['pitfall'], `${safeCommand} ${summary}`), sourceRef, errorSignature: signature,
+      });
+      db.prepare('UPDATE entries SET hits=1, last_hit_at=? WHERE id=?').run(now, entry.id);
+      return { entry: this._hydrateEntry(/** @type {Record<string, any>} */ (db.prepare('SELECT * FROM entries WHERE id=?').get(entry.id))), created: true };
+    });
+  }
+
+  /** @param {string} id @param {import('./types.js').EntryStatus} status */
+  setStatus(id, status) {
+    if (!ENTRY_STATUSES.includes(status)) throw new Error(`Invalid entry status: ${status}`);
+    return Number(this._db().prepare('UPDATE entries SET status=?, updated_at=? WHERE id=?').run(status, Date.now(), id).changes) > 0;
+  }
+
+  /** @param {string} oldId @param {import('./types.js').UpsertEntryInput} newEntryInput */
+  supersedeEntry(oldId, newEntryInput) {
+    return this._tx(() => {
+      const old = /** @type {{ id: string, scope: string, sha256: string } | undefined} */ (
+        this._db().prepare('SELECT id, scope, sha256 FROM entries WHERE id=?').get(oldId)
+      );
+      if (!old) throw new Error(`Entry not found: ${oldId}`);
+      const nextScope = String(newEntryInput.scope ?? old.scope);
+      const nextSha = contentSha256(`${String(newEntryInput.title ?? '').trim()}\n${String(newEntryInput.content ?? '').trim()}`);
+      if (nextScope === old.scope && nextSha === old.sha256) {
+        throw new Error('Cannot supersede entry with identical content');
+      }
+      this.setStatus(oldId, 'superseded');
+      const { entry } = this.upsertEntry({ ...newEntryInput, scope: nextScope, status: 'active', supersedesId: oldId });
+      return { oldId, newEntry: entry };
+    });
+  }
+
+  /** @param {{ scope?: string, period: string, summary: string }} input @returns {import('./types.js').TimelineDigest} */
+  addDigest({ scope = 'global', period, summary }) {
+    const now = Date.now(), clean = String(summary ?? '').trim(), db = this._db();
+    const ex = /** @type {{ id: string, created_at: number } | undefined} */ (db.prepare('SELECT id, created_at FROM timeline_digests WHERE scope=? AND period=?').get(scope, period));
+    const id = ex?.id ?? randomUUID(), createdAt = ex?.created_at ?? now;
+    db.prepare('INSERT OR REPLACE INTO timeline_digests (id, scope, period, summary, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(id, scope, period, clean, createdAt, now);
+    return { id, scope, period, summary: clean, createdAt, updatedAt: now };
+  }
+
+  /** @param {string} [scope] @param {number} [limit] @returns {import('./types.js').TimelineDigest[]} */
+  listDigests(scope = 'global', limit = 16) {
+    return /** @type {Array<Record<string, any>>} */ (
+      this._db().prepare('SELECT * FROM timeline_digests WHERE scope=? ORDER BY period DESC LIMIT ?').all(scope, Math.max(1, Number(limit) || 16))
+    ).map((r) => ({ id: r.id, scope: r.scope, period: r.period, summary: r.summary, createdAt: Number(r.created_at), updatedAt: Number(r.updated_at) }));
+  }
+
+  /** @param {string | null} [modelSig] @returns {{ updated: number }} */
+  recomputeTagResiduals(modelSig = null) {
+    const db = this._db(), now = Date.now();
+    const live = /** @type {Array<{ id: string, embedding: Uint8Array | null, model_sig: string | null }>} */ (
+      db.prepare("SELECT id, embedding, model_sig FROM entries WHERE status NOT IN ('superseded', 'archived')").all()
+    );
+    const liveMap = new Map(live.map((e) => [e.id, e]));
+    /** @type {Map<string, number[]>} */ const byEntry = new Map();
+    /** @type {Map<number, number>} */ const dfMap = new Map();
+    /** @type {Map<number, Float32Array[]>} */ const tagVecs = new Map();
+    for (const { entry_id, tag_id } of /** @type {Array<{ entry_id: string, tag_id: number }>} */ (db.prepare('SELECT entry_id, tag_id FROM entry_tags').all())) {
+      const e = liveMap.get(entry_id);
+      if (!e) continue;
+      dfMap.set(tag_id, (dfMap.get(tag_id) ?? 0) + 1);
+      (byEntry.get(entry_id) ?? byEntry.set(entry_id, []).get(entry_id))?.push(tag_id);
+      if (modelSig && e.model_sig === modelSig && e.embedding) {
+        const v = deserializeEmbedding(e.embedding);
+        if (v) (tagVecs.get(tag_id) ?? tagVecs.set(tag_id, []).get(tag_id))?.push(v);
+      }
+    }
+    /** @type {Map<number, Map<number, number>>} */ const cooc = new Map();
+    const inc = (a, b) => {
+      const m = cooc.get(a) ?? cooc.set(a, new Map()).get(a);
+      m?.set(b, (m.get(b) ?? 0) + 1);
+    };
+    for (const list of byEntry.values()) for (let i = 0; i < list.length; i++) for (let j = i + 1; j < list.length; j++) { inc(list[i], list[j]); inc(list[j], list[i]); }
+    /** @type {Map<number, Float32Array>} */ const centroids = new Map();
+    if (modelSig) {
+      for (const [tid, vecs] of tagVecs) {
+        const sum = new Float32Array(vecs[0].length);
+        for (const v of vecs) if (v.length === sum.length) for (let d = 0; d < sum.length; d++) sum[d] += v[d];
+        const n = norm(sum);
+        if (n > 1e-8) { for (let d = 0; d < sum.length; d++) sum[d] /= n; centroids.set(tid, sum); }
+      }
+    }
+    const allTags = /** @type {Array<{ id: number, centroid_model_sig: string | null }>} */ (db.prepare('SELECT id, centroid_model_sig FROM tags').all());
+    const activeSigs = new Set(/** @type {Array<{ model_sig: string }>} */ (db.prepare('SELECT DISTINCT model_sig FROM entries WHERE model_sig IS NOT NULL').all()).map((r) => r.model_sig));
+    const total = Math.max(1, live.length);
+    const idfs = allTags.map((t) => Math.log(1 + total / (1 + (dfMap.get(t.id) ?? 0))));
+    const meanIdf = idfs.length ? idfs.reduce((a, b) => a + b, 0) / idfs.length : 1;
+    const updC = db.prepare('UPDATE tags SET df=?, intrinsic_residual=?, centroid=?, centroid_model_sig=?, updated_at=? WHERE id=?');
+    const updN = db.prepare('UPDATE tags SET df=?, intrinsic_residual=?, updated_at=? WHERE id=?');
+    const clamp = (v) => Math.max(0.5, Math.min(2.0, v));
+    this._tx(() => {
+      allTags.forEach((tag, i) => {
+        const df = dfMap.get(tag.id) ?? 0;
+        const nbrs = Array.from((cooc.get(tag.id) ?? new Map()).entries()).sort((a, b) => b[1] - a[1]).slice(0, MAX_NEIGHBORS);
+        let res = 0.7 + 0.6 * (idfs[i] / Math.max(meanIdf, 1e-6)) - 0.15 * Math.log1p(nbrs.length);
+        const c = modelSig ? centroids.get(tag.id) : undefined;
+        if (c) {
+          const work = new Float32Array(c);
+          /** @type {Float32Array[]} */ const basis = [];
+          for (const [nid] of nbrs) {
+            const nc = centroids.get(nid);
+            if (!nc || nc.length !== c.length) continue;
+            const u = new Float32Array(nc);
+            for (const b of basis) { const p = dot(u, b); for (let d = 0; d < u.length; d++) u[d] -= p * b[d]; }
+            const un = norm(u);
+            if (un > 1e-4) {
+              for (let d = 0; d < u.length; d++) u[d] /= un;
+              basis.push(u);
+              const p = dot(work, u);
+              for (let d = 0; d < work.length; d++) work[d] -= p * u[d];
+            }
+          }
+          updC.run(df, clamp(0.5 * (0.5 + 1.5 * norm(work)) + 0.5 * clamp(res)), serializeEmbedding(c), modelSig, now, tag.id);
+        } else if (modelSig && tag.centroid_model_sig && tag.centroid_model_sig !== modelSig && !activeSigs.has(tag.centroid_model_sig)) {
+          updC.run(df, clamp(res), null, null, now, tag.id);
+        } else updN.run(df, clamp(res), now, tag.id);
+      });
+      db.prepare("INSERT OR REPLACE INTO steward_meta (key, value) VALUES ('residuals_dirty', '0')").run();
+    });
+    return { updated: allTags.length };
+  }
+
+  /** @param {import('./types.js').SleepOptions} [opts] @returns {import('./types.js').SleepSummary} */
+  sleepMaintenance({ daysStale = 30, daysArchive = 90, nowMs = Date.now() } = {}) {
+    const db = this._db();
+    /** @type {string[]} */ const staled = [];
+    /** @type {string[]} */ const archived = [];
+    const rows = /** @type {Array<{ id: string, kind: import('./types.js').EntryKind, status: string, locked: number, last_hit_at: number | null, created_at: number, updated_at: number }>} */ (
+      db.prepare("SELECT id, kind, status, locked, last_hit_at, created_at, updated_at FROM entries WHERE status IN ('active', 'stale')").all()
+    );
+    const setSt = db.prepare('UPDATE entries SET status=?, updated_at=? WHERE id=?');
+    this._tx(() => {
+      for (const r of rows) {
+        if (r.locked || IMMUNE_DECAY_KINDS.has(r.kind)) continue;
+        if (r.status === 'active' && nowMs - (r.last_hit_at ?? r.created_at) > daysStale * MS_DAY) {
+          setSt.run('stale', nowMs, r.id); staled.push(r.id);
+        } else if (r.status === 'stale' && nowMs - (r.last_hit_at ?? r.updated_at) > daysArchive * MS_DAY) {
+          setSt.run('archived', nowMs, r.id); archived.push(r.id);
+        }
+      }
+    });
+    const pendingCandidates = Number(/** @type {{ cnt: number }} */ (db.prepare("SELECT COUNT(*) AS cnt FROM entries WHERE status='candidate'").get()).cnt);
+    return { staled, archived, residualUpdated: this.recomputeTagResiduals().updated, pendingCandidates };
+  }
+
+  /** @param {string} dirPath @param {{ scope?: string, status?: import('./types.js').EntryStatus }} [opts] @returns {import('./types.js').ImportSummary} */
+  importSkillsFromDir(dirPath, { scope = 'global', status = 'active' } = {}) {
+    /** @type {import('./types.js').ImportSummary} */
+    const summary = { scanned: 0, imported: 0, deduplicated: 0, skipped: 0, errors: [] };
+    if (!existsSync(dirPath)) return summary;
+    /** @type {string[]} */ const files = [];
+    walkSkillFiles(dirPath, files);
+    for (const file of files.sort()) {
+      summary.scanned++;
+      try {
+        const raw = readFileSync(file, 'utf8').trim();
+        if (!raw) { summary.skipped++; continue; }
+        const parsed = parseSkillMarkdown(raw);
+        const title = (parsed.title || (basename(file).toLowerCase() === 'skill.md' ? basename(dirname(file)) : basename(file, extname(file)))).trim();
+        const content = (parsed.description ? `${parsed.description}\n\n${parsed.body}` : parsed.body).trim();
+        if (!content) { summary.skipped++; continue; }
+        const { deduplicated } = this.upsertEntry({
+          kind: 'skill', status, scope, title, content, sourceRef: file,
+          tags: extractCleanTags(['skill', title, ...parsed.tags], `${title} ${parsed.description ?? ''}`),
+        });
+        if (deduplicated) summary.deduplicated++; else summary.imported++;
+      } catch (err) {
+        summary.errors.push({ file, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return summary;
+  }
+
+  /** @param {string} matchExpr @param {string | string[]} scopeOrScopes @param {string[]} statuses @param {number} limit */
+  _queryFts(matchExpr, scopeOrScopes, statuses, limit) {
+    const scopes = normalizeScopes(scopeOrScopes);
+    if (!matchExpr || !statuses.length || !scopes.length) return [];
+    const sph = scopes.map(() => '?').join(', ');
+    const ph = statuses.map(() => '?').join(', ');
+    try {
+      return /** @type {Array<{ id: string, bm25: number }>} */ (
+        this._db().prepare(`SELECT f.entry_id AS id, bm25(entries_fts) AS bm25 FROM entries_fts f
+          JOIN entries e ON e.id=f.entry_id WHERE entries_fts MATCH ? AND e.scope IN (${sph}) AND e.status IN (${ph})
+          ORDER BY bm25 ASC LIMIT ?`).all(matchExpr, ...scopes, ...statuses, limit)
+      );
+    } catch { return []; }
+  }
+
+  /** @param {string | string[]} scopeOrScopes @param {string[]} statuses */
+  _loadRecallSnapshot(scopeOrScopes, statuses) {
+    const scopes = normalizeScopes(scopeOrScopes);
+    if (!scopes.length || !statuses.length) return { entries: [], residuals: new Map() };
+    const db = this._db();
+    const sph = scopes.map(() => '?').join(', ');
+    const ph = statuses.map(() => '?').join(', ');
+    const rows = /** @type {Array<Record<string, any>>} */ (db.prepare(`SELECT * FROM entries WHERE scope IN (${sph}) AND status IN (${ph})`).all(...scopes, ...statuses));
+    /** @type {Map<string, string[]>} */ const tagMap = new Map();
+    if (rows.length) {
+      const links = /** @type {Array<{ entry_id: string, name: string }>} */ (db.prepare(
+        `SELECT et.entry_id, t.name FROM entry_tags et JOIN tags t ON t.id=et.tag_id JOIN entries e ON e.id=et.entry_id WHERE e.scope IN (${sph}) AND e.status IN (${ph}) ORDER BY et.pos`,
+      ).all(...scopes, ...statuses));
+      for (const l of links) (tagMap.get(l.entry_id) ?? tagMap.set(l.entry_id, []).get(l.entry_id))?.push(l.name);
+    }
+    const residuals = new Map(/** @type {Array<{ name: string, intrinsic_residual: number }>} */ (
+      db.prepare('SELECT name, intrinsic_residual FROM tags').all()
+    ).map((t) => [t.name, Number(t.intrinsic_residual) || 1.0]));
+    return { entries: rows.map((r) => mapEntry(r, tagMap.get(r.id) ?? [])), residuals };
+  }
+
+  getCounts() {
+    const db = this._db();
+    const count = (sql) => Number(/** @type {{ cnt: number }} */ (db.prepare(sql).get()).cnt);
+    /** @type {Record<string, number>} */ const byStatus = {};
+    /** @type {Record<string, number>} */ const byKind = {};
+    for (const r of /** @type {Array<{ status: string, cnt: number }>} */ (db.prepare('SELECT status, COUNT(*) AS cnt FROM entries GROUP BY status').all())) byStatus[r.status] = Number(r.cnt);
+    for (const r of /** @type {Array<{ kind: string, cnt: number }>} */ (db.prepare('SELECT kind, COUNT(*) AS cnt FROM entries GROUP BY kind').all())) byKind[r.kind] = Number(r.cnt);
+    return {
+      total: count('SELECT COUNT(*) AS cnt FROM entries'), byStatus, byKind,
+      tags: count('SELECT COUNT(*) AS cnt FROM tags'), digests: count('SELECT COUNT(*) AS cnt FROM timeline_digests'),
+      healthState: this.healthState, ftsMode: this.ftsMode,
+    };
+  }
+
+  close() {
+    if (this._closed || !this.db) return;
+    this._closed = true;
+    try { this.db.close(); } finally { this.db = null; }
+  }
+}

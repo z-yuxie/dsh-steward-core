@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Steward core",
+    "description": "Local SQLite memory store with TagMemo retrieval, tool pitfall tracking, and skill import."
+  }
+}

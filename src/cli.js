@@ -1,0 +1,202 @@
+#!/usr/bin/env node
+// @ts-check
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { pathToFileURL } from 'node:url'
+import { StewardStore } from './store.js'
+import { recallMemories } from './retrieval.js'
+import { stripAuthorBias } from './blind-review.js'
+
+const defaultDbPath = () =>
+  process.env.DSH_STEWARD_DB || path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'steward', 'memory.db')
+
+/** @param {string[]} argv */
+function parseArgs(argv) {
+  /** @type {Record<string, string | boolean>} */
+  const flags = {}
+  /** @type {string[]} */
+  const positional = []
+  for (let i = 0; i < argv.length; i += 1) {
+    const t = argv[i]
+    if (t === '--') { positional.push(...argv.slice(i + 1)); break }
+    if (!t.startsWith('--')) { positional.push(t); continue }
+    const eq = t.indexOf('=')
+    if (eq !== -1) flags[t.slice(2, eq)] = t.slice(eq + 1)
+    else if (argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) flags[t.slice(2)] = argv[++i]
+    else flags[t.slice(2)] = true
+  }
+  return { flags, positional }
+}
+
+const str = (flags, k, fb = '') => (typeof flags[k] === 'string' ? flags[k] : fb)
+const num = (flags, k, fb) => (typeof flags[k] === 'string' && Number.isFinite(Number(flags[k])) ? Number(flags[k]) : fb)
+const splitList = (v) => (v ? String(v).split(/[;,]/).map((s) => s.trim()).filter(Boolean) : [])
+const printJson = (obj) => process.stdout.write(`${JSON.stringify(obj, null, 2)}\n`)
+
+/**
+ * Validate eval JSON against the target entry.
+ * @param {string} evalPath
+ * @param {{ id: string, sha256: string }} entry
+ * @param {boolean} requireEval
+ */
+function checkEvalGate(evalPath, entry, requireEval) {
+  const raw = JSON.parse(fs.readFileSync(evalPath, 'utf8'))
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, reason: 'Eval file must contain a JSON object' }
+  }
+  const hasEntryId = typeof raw.entryId === 'string' && raw.entryId.trim().length > 0
+  const hasSha256 = typeof raw.sha256 === 'string' && raw.sha256.trim().length > 0
+  if (requireEval && !hasEntryId && !hasSha256) {
+    return { ok: false, reason: 'Eval gate rejected: --require-eval requires eval JSON to bind entryId or sha256' }
+  }
+  if (raw.entryId !== undefined && raw.entryId !== entry.id) {
+    return { ok: false, reason: `Eval gate rejected: entryId mismatch (${String(raw.entryId)} !== ${entry.id})` }
+  }
+  if (raw.sha256 !== undefined && raw.sha256 !== entry.sha256) {
+    return { ok: false, reason: `Eval gate rejected: sha256 mismatch (${String(raw.sha256)} !== ${entry.sha256})` }
+  }
+  if (raw.passed === false) return { ok: false, reason: 'Eval gate rejected: passed is false' }
+  const hasScores = typeof raw.candidateScore === 'number' && typeof raw.baselineScore === 'number'
+  if (hasScores && raw.candidateScore < raw.baselineScore) {
+    return { ok: false, reason: `Eval gate rejected: candidateScore (${raw.candidateScore}) < baselineScore (${raw.baselineScore})` }
+  }
+  if (raw.passed === true || (hasScores && raw.candidateScore >= raw.baselineScore)) {
+    return { ok: true, reason: 'Eval gate passed' }
+  }
+  return { ok: false, reason: 'Eval file must specify passed: true or candidateScore >= baselineScore' }
+}
+
+const USAGE = [
+  'Usage: steward-core [--db <path>] <command> [options]',
+  '  status | search <query> | import-skills <dir> | sleep | pending',
+  '  approve <id> [--eval <json>] [--require-eval] [--force] | reject <id> | supersede <oldId> --title --content',
+  '  add-digest --scope --period --summary | review --goal [--diff-file|--git-diff] [--rubric] [--raw-file]',
+].join('\n')
+
+/** @param {string[]} argv */
+export function main(argv) {
+  const { flags, positional } = parseArgs(argv)
+  const cmd = positional[0]
+  if (!cmd || cmd === 'help' || flags.help) { process.stdout.write(`${USAGE}\n`); return cmd ? 0 : 1 }
+
+  if (cmd === 'review') {
+    const rawFile = str(flags, 'raw-file')
+    const raw = rawFile ? JSON.parse(fs.readFileSync(rawFile, 'utf8')) : {}
+    let artifactsOrDiff = typeof raw.artifactsOrDiff === 'string' ? raw.artifactsOrDiff : typeof raw.diff === 'string' ? raw.diff : ''
+    const diffFile = str(flags, 'diff-file')
+    if (diffFile) artifactsOrDiff = fs.readFileSync(diffFile, 'utf8')
+    else if (flags['git-diff']) artifactsOrDiff = execFileSync('git', ['diff'], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+    printJson(stripAuthorBias({
+      ...raw,
+      goal: str(flags, 'goal') || raw.goal || '',
+      rubric: flags.rubric ? splitList(str(flags, 'rubric')) : raw.rubric,
+      artifactsOrDiff,
+      deterministicChecks: flags.checks ? splitList(str(flags, 'checks')) : raw.deterministicChecks,
+    }))
+    return 0
+  }
+
+  const dbPath = str(flags, 'db') || defaultDbPath()
+  const store = new StewardStore(dbPath)
+  try {
+    switch (cmd) {
+      case 'status':
+        printJson({ dbPath, ...store.getCounts() })
+        return 0
+      case 'search': {
+        const query = positional.slice(1).join(' ').trim()
+        if (!query) throw new Error('search requires a query')
+        printJson(recallMemories(store, query, {
+          scope: str(flags, 'scope', 'global'),
+          topK: Math.max(1, Math.trunc(num(flags, 'top-k', 5))),
+          includeStale: Boolean(flags['include-stale']),
+          recordHits: false,
+        }))
+        return 0
+      }
+      case 'import-skills': {
+        const dirPath = positional[1]
+        const status = str(flags, 'status', 'active')
+        if (!dirPath) throw new Error('import-skills requires a directory path')
+        if (status !== 'active' && status !== 'candidate') throw new Error(`Invalid --status: ${status}`)
+        printJson(store.importSkillsFromDir(dirPath, { scope: str(flags, 'scope', 'global'), status }))
+        return 0
+      }
+      case 'sleep':
+        printJson(store.sleepMaintenance({ daysStale: num(flags, 'days-stale', 30), daysArchive: num(flags, 'days-archive', 90) }))
+        return 0
+      case 'pending': {
+        const entries = store.listEntries({ status: 'candidate', scope: str(flags, 'scope') || undefined, limit: Math.max(1, Math.trunc(num(flags, 'limit', 100))) })
+        printJson({ count: entries.length, entries })
+        return 0
+      }
+      case 'approve': {
+        const id = positional[1]
+        if (!id) throw new Error('approve requires an entry id')
+        const entry = store.getEntry(id)
+        if (!entry) throw new Error(`Entry not found: ${id}`)
+        if (entry.status === 'archived' || entry.status === 'superseded') {
+          process.stderr.write(`Cannot resurrect ${entry.status} entry: ${id}\n`)
+          return 1
+        }
+        const canApprove = entry.status === 'candidate' || (entry.status === 'disputed' && Boolean(flags.force))
+        if (!canApprove) {
+          process.stderr.write(`Cannot approve entry with status '${entry.status}' (only 'candidate', or 'disputed' with --force)\n`)
+          return 1
+        }
+        const evalFile = str(flags, 'eval')
+        const requireEval = Boolean(flags['require-eval'])
+        if (requireEval && !evalFile) {
+          process.stderr.write('--require-eval requires --eval <file>\n')
+          return 1
+        }
+        if (evalFile) {
+          const gate = checkEvalGate(evalFile, entry, requireEval)
+          if (!gate.ok) { process.stderr.write(`${gate.reason}\n`); return 1 }
+        }
+        const updated = store.setStatus(id, 'active')
+        printJson({ id, status: 'active', updated })
+        return updated ? 0 : 1
+      }
+      case 'reject': {
+        const id = positional[1]
+        if (!id) throw new Error('reject requires an entry id')
+        if (!store.getEntry(id)) throw new Error(`Entry not found: ${id}`)
+        const updated = store.setStatus(id, 'archived')
+        printJson({ id, status: 'archived', updated })
+        return updated ? 0 : 1
+      }
+      case 'supersede': {
+        const [oldId, title, content] = [positional[1], str(flags, 'title'), str(flags, 'content')]
+        if (!oldId || !title || !content) throw new Error('supersede requires <oldId> --title "..." --content "..."')
+        printJson(store.supersedeEntry(oldId, {
+          kind: str(flags, 'kind', 'rule'),
+          scope: str(flags, 'scope', 'global'),
+          title,
+          content,
+          tags: splitList(str(flags, 'tags')),
+        }))
+        return 0
+      }
+      case 'add-digest': {
+        const [period, summary] = [str(flags, 'period'), str(flags, 'summary')]
+        if (!period || !summary) throw new Error('add-digest requires --period and --summary')
+        printJson(store.addDigest({ scope: str(flags, 'scope', 'global'), period, summary }))
+        return 0
+      }
+      default:
+        process.stderr.write(`Unknown command: ${cmd}\n${USAGE}\n`)
+        return 1
+    }
+  } finally {
+    store.close()
+  }
+}
+
+const isDirectRun = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+if (isDirectRun) {
+  try { process.exitCode = main(process.argv.slice(2)) }
+  catch (err) { process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`); process.exitCode = 1 }
+}

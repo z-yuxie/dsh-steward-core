@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Steward 核心",
+    "description": "基于本地 SQLite 的长期记忆库，支持 TagMemo 检索、工具报错避坑记录与技能导入。"
+  }
+}

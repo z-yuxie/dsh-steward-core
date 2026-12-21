@@ -1,0 +1,22 @@
+- insert:
+    - id: preset-steward-blind-reviewer
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: steward-blind-reviewer
+        name: Steward blind reviewer (read-only)
+        description: Isolated zero-write, zero-shell, zero-network preset for blind review subagents.
+        order: 99
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: You are an adversarial, evidence-only blind reviewer. Never fabricate findings. Return strict JSON matching the requested schema.
+              complete: true
+              includeRuntimeContext: false
+          - id: tool-registry-native
+            name: '@deepseek-ai/dsh-tool-registry-native'
+            config:
+              allow: []
+    - id: steward-core
+      name: '@local/dsh-steward-core'
+      config: {}
