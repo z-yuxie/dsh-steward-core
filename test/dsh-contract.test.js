@@ -199,6 +199,14 @@ test('DSH 0.3.0-rc.4 contract: two-tier scope, CLI alignment, stateless recall, 
     assert.ok(searchAfterSup.results.some((r) => r.entry.title === 'Alpha WAL rule v2'))
     assert.ok(!searchAfterSup.results.some((r) => r.entry.title === 'Alpha WAL rule v1'))
 
+    // CLI `search --scope` queries strictly a single scope; `--cwd` overlays `global`
+    const cliSingleScope = runCli('search', 'SQLite WAL', '--scope', scopeA)
+    assert.ok(cliSingleScope.results.length >= 1)
+    assert.ok(cliSingleScope.results.every((r) => r.entry.scope === scopeA))
+    const cliCwdScope = runCli('search', 'SQLite WAL', '--cwd', wsASub)
+    assert.ok(cliCwdScope.results.some((r) => r.entry.scope === scopeA))
+    assert.ok(cliCwdScope.results.some((r) => r.entry.scope === 'global'))
+
     // Cross-project & global write barriers
     assert.equal((await ctx.getTool('steward_search').execute({ query: 'SQLite', scope: scopeB }, { agent: agentA })).denied, true)
     assert.equal((await ctx.getTool('steward_load').execute({ id: betaSecretId }, { agent: agentA })).denied, true)

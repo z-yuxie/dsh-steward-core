@@ -124,10 +124,14 @@ export function main(argv) {
       case 'search': {
         const query = positional.slice(1).join(' ').trim()
         if (!query) throw new Error('search requires a query')
-        const targetScope = resolveCliScope(flags, 'global')
+        const explicitScope = str(flags, 'scope').trim()
+        const targetScope = explicitScope || resolveCliScope(flags, 'global')
+        const scopes = explicitScope
+          ? [explicitScope]
+          : (targetScope === 'global' ? ['global'] : [targetScope, 'global'])
         printJson(recallMemories(store, query, {
           scope: targetScope,
-          scopes: targetScope === 'global' ? ['global'] : [targetScope, 'global'],
+          scopes,
           topK: Math.max(1, Math.trunc(num(flags, 'top-k', 5))),
           includeStale: Boolean(flags['include-stale']),
           recordHits: false,
