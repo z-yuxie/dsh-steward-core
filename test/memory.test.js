@@ -820,9 +820,9 @@ Verify evidence anchors and fail-closed gates before approval.
     }
   });
 
-  // Optional check against local harness skills directory when present
-  const externalSkillsDir = 'D:\\Projects\\GitHub\\deepseek-harness\\.agents\\skills';
-  if (existsSync(externalSkillsDir)) {
+  // Optional check against an external skills directory when explicitly provided via env
+  const externalSkillsDir = process.env.DSH_SKILLS_FIXTURE_DIR;
+  if (externalSkillsDir && existsSync(externalSkillsDir)) {
     await t.test('optional external skills directory import', () => {
       const store = new StewardStore(':memory:');
       try {

@@ -5,12 +5,16 @@
 - **零外部运行时依赖**：纯现代 ESM `.js` + `// @ts-check` JSDoc，直接使用 Node `v24.22.x` 原生 `node:sqlite`。
 - **单库双态**：宿主插件仅做零 LLM 轻量注入与严格隔离的候选采集；所有生命周期收敛、评估审批与盲审包生成均在离线 CLI 完成。
 
-## 安装（Windows Desktop）
+## 安装
 
-> **前置要求**：使用 `--profile desktop` 安装前，必须**先启动一次 DeepSeek Harness Desktop 完成 profile 初始化，然后完全退出 Desktop**，再执行安装命令。
+> **前置要求**：使用 `--profile desktop` 安装前，必须**先启动一次 DeepSeek Harness Desktop 完成 profile 初始化，然后完全退出 Desktop**，再执行安装命令（Windows 下使用 DSH 安装目录 `resources\runtime\cli\bin\dsh.cmd`）。
 
-```powershell
-D:\DevTools\DSH\resources\runtime\cli\bin\dsh.cmd plugin --profile desktop add D:\Projects\Local\dsh-steward-core
+```bash
+# 方式一：直接从 GitHub 安装
+dsh plugin --profile desktop add github:z-yuxie/dsh-steward-core
+
+# 方式二：从本地克隆路径安装（需使用绝对路径）
+dsh plugin --profile desktop add /path/to/dsh-steward-core
 ```
 
 默认数据库位置：
@@ -66,7 +70,7 @@ steward-core status
 steward-core search "sqlite wal" --scope global --top-k 5
 
 # 批量导入 SKILL.md 目录
-steward-core import-skills D:\Projects\GitHub\deepseek-harness\.agents\skills --scope global --status active
+steward-core import-skills ./.agents/skills --scope global --status active
 
 # 离线睡眠维护（衰减/归档 + 标签残差重算）
 steward-core sleep --days-stale 30 --days-archive 90
@@ -102,6 +106,6 @@ steward-core review --goal "核验 SQLite WAL 改动" --git-diff --rubric "安�
 
 ## 测试
 
-```powershell
-node --test test/plugin-review.test.js test/dsh-host.integration.test.js
+```bash
+node --test
 ```
