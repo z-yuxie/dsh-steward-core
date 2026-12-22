@@ -1,6 +1,6 @@
 # @local/dsh-steward-core
 
-极简零依赖的 DeepSeek Harness（`0.3.0-rc.4`）跨会话记忆、后台异步抽取（Write-Behind）、只读记忆验真/整理子代理与独立跨家族剥离 CoT 审查插件（`v0.4.1`）。
+极简零依赖的 DeepSeek Harness（`0.3.0-rc.4`）跨会话记忆、无工具 One-Shot 后台异步抽取（`ctx.llm.stream()`）、只读记忆验真/整理子代理与独立跨家族剥离 CoT 审查插件（`v0.4.2`）。
 
 - **零外部运行时依赖**：纯现代 ESM `.js` + `// @ts-check` JSDoc，直接使用 Node `v24.22.x` 原生 `node:sqlite`。
 - **单库双态、克制边界**：宿主插件只做零 LLM 的**无状态单回合召回**、只读 `global` 共享骨架与严格隔离的工作区提案；所有生命周期收敛、评估审批与通用技能导入均在离线 CLI 完成。
@@ -29,13 +29,14 @@ dsh plugin --profile desktop add /path/to/dsh-steward-core
 - **SQLite 数据库**：无需删库；缺 `entries_fts` 的旧库首次打开时会自动回填既有行。
 - **CLI**：改用 Node 24 原生 `node:util` `parseArgs`；支持 `curate-packet`/`apply-plan` 使用 `--scope global --allow-global`。
 
-## v0.4.1 架构：1 确定性内核 + 3 只读记忆子代理角色 + 1 独立盲审
+## v0.4.2 架构：1 确定性内核 + 无工具 One-Shot 抽取 + 2 专职只读子代理 + 1 独立盲审
 
-插件采用**两层正交作用域** + **旁路异步 Write-Behind 抽取** + **保守默认的三级准入治理**：
+插件采用**两层正交作用域** + **直调 DSH `ctx.llm.stream()` 的无工具 Write-Behind 抽取** + **保守默认的三级准入治理**：
 
 - **`global`（只读共享层）**：存放由人类通过离线 CLI 维护的通用技能与时间线骨架，默认对所有工作区**只读可见，严禁任何前台 Agent 或后台抽取直接写入/修改**；
 - **`ws:<basename>-<hash8>`（工作区私有层）**：基于 `workingDirectory` 向上查找 `.git` 根并规范化计算（与 CLI `scope --cwd` 共用同一函数），项目 A 与项目 B 严格读写隔离；无 `cwd` 时退化为 `session:<id>`。调度时同步锁定 `{ scope, workspaceRoot, snapshot }`，防止防抖期间切换目录导致跨项目串写。
-- **Write-Behind 后台抽取（`memory-extractor`）**：主工作 Agent 零提示词负担、零上下文污染。超长对话按头部顺序完整分片（不吞前段消息），每片只将 watermark 推进至实际处理到的最后一个 `seq`；冷却期触发会自动延后重试。
+- **Write-Behind 无工具 One-Shot 抽取（`ctx.llm.stream()`）**：对齐 DSH `compaction-basic/src/summarizer.ts` 及 Mem0 / Mastra 做法——后台抽取**不 spawn 子代理、不建持久子会话、不挂任何工具**（物理杜绝翻源码超时与提示注入读宿主文件），天然忽略 `reasoning-delta` 思考流，默认 `45s` 硬超时；代码锚点真伪由确定性内核 O(1) 校验。超长对话按头部顺序完整分片，冷却期触发自动延后重试。
+- **`steward-memory-agent` 专职验真与整理**：仅低频、需读盘核对的 `memory-verifier` 和 `memory-curator` 使用只读文件子代理预设。
 - **严格 `trustLevel` 语义**：`'human'` 仅由人类离线 CLI（`approve` / `import-skills` / `apply-plan --promote-trust`）产生；`steward_propose` 与后台抽取写入一律标记为 `'auto'`。
 - **三级准入治理（默认 `'candidate-only'`）**：
   - **默认 `'candidate-only'`**：所有自动抽取条目均先落入当前工作区 `candidate` 队列，人工审核后生效。
@@ -54,7 +55,8 @@ dsh plugin --profile desktop add /path/to/dsh-steward-core
 | `extractCooldownMs` | `30000` | 抽取失败/超时后的会话冷却毫秒数（`0..300000`），期间不推进游标 |
 | `extractBatchTurns` | `6` | 单次累积人类轮次上限（`1..20`），超过则立即后台切片抽取 |
 | `extractBatchChars` | `8000` | 单次累积有效字符上限（`1000..30000`），超过则立即后台切片抽取 |
-| `extractTimeoutMs` | `20000` | 后台抽取子代理硬超时（`1000..60000` ms） |
+| `extractTimeoutMs` | `45000` | 后台 One-Shot `ctx.llm.stream()` 抽取硬超时（`1000..120000` ms） |
+| `extractMaxTokens` | `undefined` | 可选的后台抽取 `maxTokens` 上限（`512..65536`）；默认不传以兼容推理模型适配器默认值 |
 | `reviewerPreset` | `'steward-blind-reviewer'` | 内置零写、零 Shell、零网络只读子代理预设（由 `cordis.patch.yml` 注册）；若未注册，审查 fail-closed 返回 `verdict: 'ERROR'` |
 | `reviewerModels` | `[]` | 异构审校模型列表（如 `['anthropic/claude-sonnet-4', 'openai/gpt-5']`）；未配置跨家族模型时返回 `verdict: 'INCONCLUSIVE'` |
 | `allowedModels` | `[]` | 可选审校模型白名单；非空时仅允许白名单内模型参与审查，过滤为空直接返回 `ERROR` |

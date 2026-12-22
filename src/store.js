@@ -910,17 +910,30 @@ export class StewardStore {
     });
   }
 
-  /** @param {string} sessionId @param {number} [resetToSeq] */
-  resetExtractWatermark(sessionId, resetToSeq = -1) {
+  /** @param {string} sessionId @param {number} [resetToSeq] @param {{ clearTaint?: boolean }} [opts] */
+  resetExtractWatermark(sessionId, resetToSeq = -1, opts = {}) {
     const sid = String(sessionId ?? '').trim();
-    if (!sid) return false;
-    const safeSeq = Number.isSafeInteger(resetToSeq) && resetToSeq >= -1 ? resetToSeq : -1;
+    if (!sid || !Number.isSafeInteger(resetToSeq) || resetToSeq < -1) return false;
     const now = Date.now();
-    this._db().prepare(`INSERT INTO extract_watermarks (session_id, last_seq, last_extracted_at, tainted, updated_at)
-      VALUES (?, ?, 0, 0, ?)
-      ON CONFLICT(session_id) DO UPDATE SET last_seq=excluded.last_seq, updated_at=excluded.updated_at`).run(
-      sid, safeSeq, now,
-    );
+    const clearTaint = opts?.clearTaint === true;
+    const ex = this._db().prepare('SELECT session_id FROM extract_watermarks WHERE session_id=?').get(sid);
+    if (!ex && !clearTaint) {
+      // Do not insert a tainted=0 row for a missing forked session before parent taint can be inherited
+      return true;
+    }
+    if (clearTaint) {
+      this._db().prepare(`INSERT INTO extract_watermarks (session_id, last_seq, last_extracted_at, tainted, updated_at)
+        VALUES (?, ?, 0, 0, ?)
+        ON CONFLICT(session_id) DO UPDATE SET last_seq=excluded.last_seq, last_extracted_at=0, tainted=0, updated_at=excluded.updated_at`).run(
+        sid, resetToSeq, now,
+      );
+    } else {
+      this._db().prepare(`INSERT INTO extract_watermarks (session_id, last_seq, last_extracted_at, tainted, updated_at)
+        VALUES (?, ?, 0, 0, ?)
+        ON CONFLICT(session_id) DO UPDATE SET last_seq=excluded.last_seq, last_extracted_at=0, updated_at=excluded.updated_at`).run(
+        sid, resetToSeq, now,
+      );
+    }
     return true;
   }
 

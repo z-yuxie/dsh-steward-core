@@ -22,6 +22,7 @@ import {
 } from './memory-agents.js'
 import {
   admitExtractedItems,
+  createLlmOneShotRunner,
   extractConversationSlice,
   runMemoryExtractor,
   shouldExtractSlice,
@@ -49,8 +50,12 @@ export function resolveDefaultDbPath() {
 /** @param {Record<string, unknown>} raw */
 function normalizeConfig(raw) {
   const cfg = raw && typeof raw === 'object' ? raw : {}
-  const clamp = (v, min, max, fb) => (Number.isFinite(Number(v)) ? Math.max(min, Math.min(max, Math.trunc(Number(v)))) : fb)
+  const clamp = (v, min, max, fb) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.min(max, Math.trunc(v))) : fb)
   const str = (v, fb) => (typeof v === 'string' && v.trim() ? v.trim() : fb)
+  const rawMemModel = cfg.memoryAgentModel
+  const memoryAgentModel = (typeof rawMemModel === 'string' && rawMemModel.trim())
+    ? rawMemModel.trim()
+    : (rawMemModel && typeof rawMemModel === 'object' && !Array.isArray(rawMemModel) ? rawMemModel : null)
   return {
     dbPath: str(cfg.dbPath, resolveDefaultDbPath()),
     skeletonMaxTokens: clamp(cfg.skeletonMaxTokens, 128, 4000, 800),
@@ -62,9 +67,7 @@ function normalizeConfig(raw) {
     reviewFinders: clamp(cfg.reviewFinders, 1, 3, 1),
     reviewerPreset: str(cfg.reviewerPreset, DEFAULT_REVIEWER_PRESET),
     memoryAgentPreset: str(cfg.memoryAgentPreset, DEFAULT_MEMORY_AGENT_PRESET),
-    memoryAgentModel: (typeof cfg.memoryAgentModel === 'string' && cfg.memoryAgentModel.trim())
-      ? cfg.memoryAgentModel.trim()
-      : (cfg.memoryAgentModel && typeof cfg.memoryAgentModel === 'object' ? cfg.memoryAgentModel : null),
+    memoryAgentModel,
     verifyMode: VERIFY_MODES.has(String(cfg.verifyMode)) ? String(cfg.verifyMode) : 'on-drift',
     verifyTimeoutMs: clamp(cfg.verifyTimeoutMs, 1000, 60_000, 15_000),
     curateAutoApply: cfg.curateAutoApply === true,
@@ -74,7 +77,8 @@ function normalizeConfig(raw) {
     extractCooldownMs: clamp(cfg.extractCooldownMs, 0, 300_000, 30_000),
     extractBatchTurns: clamp(cfg.extractBatchTurns, 1, 20, 6),
     extractBatchChars: clamp(cfg.extractBatchChars, 1000, 30_000, 8000),
-    extractTimeoutMs: clamp(cfg.extractTimeoutMs, 1000, 60_000, 20_000),
+    extractTimeoutMs: clamp(cfg.extractTimeoutMs, 1000, 120_000, 45_000),
+    extractMaxTokens: cfg.extractMaxTokens !== undefined ? clamp(cfg.extractMaxTokens, 512, 65_536, 4096) : undefined,
     reviewerModels: Array.isArray(cfg.reviewerModels) ? cfg.reviewerModels : [],
     allowedModelsInvalid: cfg.allowedModels !== undefined && !Array.isArray(cfg.allowedModels),
     allowedModels: Array.isArray(cfg.allowedModels) ? cfg.allowedModels : [],
@@ -178,6 +182,22 @@ function resolveMemoryAgentModel(config, parentModel) {
     return { ok: false, modelHint: null, reason: 'memoryAgentModel is not in allowedModels' }
   }
   return { ok: true, modelHint: config.memoryAgentModel }
+}
+
+/** @param {ReturnType<typeof normalizeConfig>} config @param {any} parentModel */
+function resolveExtractLlmRoute(config, parentModel) {
+  const check = resolveMemoryAgentModel(config, parentModel)
+  if (!check.ok) return { ok: false, provider: '', model: '', reason: check.reason }
+  const target = check.modelHint ? modelParts(check.modelHint) : modelParts(parentModel)
+  const provider = target.provider || (typeof parentModel?.provider === 'string' ? parentModel.provider.trim() : '')
+  const model = target.model
+  if (!provider || !model) {
+    return { ok: false, provider: '', model: '', reason: 'missing provider or model route for one-shot extraction' }
+  }
+  // Re-validate final resolved provider/model against allowedModels when inheriting provider
+  const resolvedCheck = resolveMemoryAgentModel({ ...config, memoryAgentModel: `${provider}/${model}` }, parentModel)
+  if (!resolvedCheck.ok) return { ok: false, provider: '', model: '', reason: resolvedCheck.reason }
+  return { ok: true, provider, model, reason: '' }
 }
 
 /**
@@ -456,7 +476,9 @@ export function apply(ctx, rawConfig = {}) {
       if (!job) return
       const last = state.pendingQueue[state.pendingQueue.length - 1]
       if (last && last.scope === job.scope) {
-        state.pendingQueue[state.pendingQueue.length - 1] = job
+        if (job.snapshot.length >= last.snapshot.length) {
+          state.pendingQueue[state.pendingQueue.length - 1] = job
+        }
         return
       }
       if (state.pendingQueue.length >= 2) state.pendingQueue.shift()
@@ -608,40 +630,29 @@ export function apply(ctx, rawConfig = {}) {
         return
       }
 
-      // Acquire in-flight guard synchronously BEFORE any await to eliminate TOCTOU duplicate spawns
+      // Acquire in-flight guard synchronously BEFORE any await to eliminate TOCTOU duplicate requests
       state.running = true
       const ac = new AbortController()
       state.abortController = ac
       try {
-        const subagents = ctx.get?.('subagents')
-        const agentPresets = ctx.get?.('agentPresets')
-        const modelCheck = resolveMemoryAgentModel(config, agent?.model?.current?.())
-        if (
-          !subagents
-          || typeof subagents.startActivation !== 'function'
-          || !config.memoryAgentPreset
-          || !modelCheck.ok
-          || !(await isPresetRegistered(agentPresets, config.memoryAgentPreset))
-        ) {
-          if (!modelCheck.ok) {
-            ctx.logger?.warn?.(`[steward-core] auto-extract skipped (${trigger}): ${modelCheck.reason}`)
+        const llm = typeof ctx.get === 'function' ? ctx.get('llm') : ctx.llm
+        const routeCheck = resolveExtractLlmRoute(config, agent?.model?.current?.())
+        if (!llm || typeof llm.stream !== 'function' || !routeCheck.ok) {
+          if (!routeCheck.ok) {
+            ctx.logger?.warn?.(`[steward-core] auto-extract skipped (${trigger}): ${routeCheck.reason}`)
           }
           return
         }
-        // Re-verify agent liveness after async preset lookup (keep pinned job.scope intact!)
         if (disposed || ac.signal.aborted) return
-        const liveCheck = ctx.get?.('agents') ?? ctx.agents
-        if (liveCheck && typeof liveCheck.get === 'function' && liveCheck.get(agent.id) !== agent) return
 
         const existingEntries = store.listEntries({ scope, limit: 20 })
-        const runner = createMemorySubagentRunner(subagents, agent, {
-          provider: 'spawn',
-          agentPreset: config.memoryAgentPreset,
+        const runner = createLlmOneShotRunner(llm, {
+          provider: routeCheck.provider,
+          model: routeCheck.model,
+          sessionId,
           signal: ac.signal,
-          modelHint: modelCheck.modelHint,
           timeoutMs: config.extractTimeoutMs,
-          onActivationStart: (childId) => internalSubagentSessions.add(childId),
-          onActivationEnd: (childId) => internalSubagentSessions.delete(childId),
+          maxTokens: config.extractMaxTokens,
         })
         const res = await runMemoryExtractor(slice, existingEntries, runner)
         if (disposed || ac.signal.aborted) return
@@ -659,7 +670,13 @@ export function apply(ctx, rawConfig = {}) {
           store.setExtractWatermark(sessionId, slice.toSeq, Date.now(), { tainted: slice.hasExternalTaint })
           state.lastFailureAt = 0
           if (slice.hasMore) {
-            enqueuePendingJob(state, { ...job, trigger: 'chunk-continue' })
+            // Prioritize same-scope chunk continuation ahead of any queued different-scope job
+            const cont = { ...job, trigger: 'chunk-continue' }
+            if (state.pendingQueue.length > 0 && state.pendingQueue[0].scope !== job.scope) {
+              state.pendingQueue.unshift(cont)
+            } else {
+              enqueuePendingJob(state, cont)
+            }
           }
         } else {
           state.lastFailureAt = Date.now()
@@ -699,13 +716,15 @@ export function apply(ctx, rawConfig = {}) {
       if (!sessionId) return
       const state = getExtractState(sessionId)
 
-      // If cwd/scope switched while a previous scope's job was waiting, flush the old job immediately!
+      // If cwd/scope switched while a previous scope's job was waiting, flush old job first and serialize new job behind it!
       if (state.scheduledJob && state.scheduledJob.scope !== pinned.scope) {
         const oldJob = state.scheduledJob
         if (state.timer) { clearTimeout(state.timer); state.timer = null }
         state.isReflushTimer = false
         state.scheduledJob = null
+        enqueuePendingJob(state, pinned)
         runDetached(() => { void runBackgroundExtract(agent, oldJob, 'scope-switch-flush') })
+        return
       } else if (state.timer && !state.isReflushTimer) {
         clearTimeout(state.timer)
         state.timer = null
