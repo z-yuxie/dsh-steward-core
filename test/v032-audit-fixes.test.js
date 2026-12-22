@@ -126,6 +126,76 @@ test('C1/H1: both presets allow structured_output and instruct calling it', () =
   assert.match(revBlock, /calling the structured_output tool/)
 })
 
+function assertSafeYamlPatch(text) {
+  assert.ok(!text.includes('\t'), 'YAML patch must not contain tab characters')
+  const lines = text.split(/\r?\n/)
+  let blockKeyIndent = null
+
+  for (let i = 0; i < lines.length; i++) {
+    const raw = lines[i]
+    if (!raw.trim() || raw.trimStart().startsWith('#')) continue
+
+    const indent = raw.length - raw.trimStart().length
+    if (blockKeyIndent !== null) {
+      if (indent > blockKeyIndent) continue
+      blockKeyIndent = null
+    }
+
+    const m = raw.match(/^(\s*)(?:-\s+)?([A-Za-z0-9_-]+):\s+(.+)$/)
+    if (!m) continue
+
+    const keyIndent = m[1].length + (raw.slice(m[1].length).startsWith('- ') ? 2 : 0)
+    const val = m[3].trim()
+
+    if (/^[>|][+-]?$/.test(val)) {
+      blockKeyIndent = keyIndent
+      continue
+    }
+
+    const isSingleQuoted = val.length >= 2 && val.startsWith("'") && val.endsWith("'")
+    const isDoubleQuoted = val.length >= 2 && val.startsWith('"') && val.endsWith('"')
+    const isEmptyFlow = val === '{}' || val === '[]'
+    if (isSingleQuoted || isDoubleQuoted || isEmptyFlow) continue
+
+    assert.ok(
+      !val.includes(': ') && !val.endsWith(':'),
+      `Line ${i + 1}: unquoted YAML value contains ": " or trailing ":" which breaks strict YAML parsers: ${raw.trim()}`,
+    )
+    assert.ok(
+      !val.includes(' #'),
+      `Line ${i + 1}: unquoted YAML value contains " #" which may be truncated as a comment: ${raw.trim()}`,
+    )
+  }
+}
+
+test('YAML hygiene: cordis.patch.yml avoids unquoted colon-space traps and uses valid block scalars', () => {
+  const patch = fs.readFileSync(PATCH_PATH, 'utf8')
+  assertSafeYamlPatch(patch)
+
+  const lines = patch.split(/\r?\n/)
+  const prefixLines = []
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(\s*)prefix:\s*(.*)$/)
+    if (m) {
+      prefixLines.push({ line: i + 1, indent: m[1].length, value: m[2].trim(), next: lines[i + 1] ?? '' })
+    }
+  }
+  assert.equal(prefixLines.length, 2, 'Expected exactly two persona prefix entries in cordis.patch.yml')
+  for (const entry of prefixLines) {
+    assert.equal(entry.value, '>-', `Line ${entry.line}: persona prefix must use folded block scalar >-`)
+    const nextIndent = entry.next.length - entry.next.trimStart().length
+    assert.ok(
+      entry.next.trim().length > 0 && nextIndent > entry.indent,
+      `Line ${entry.line}: block scalar content must be non-empty and indented deeper than prefix:`,
+    )
+  }
+
+  assert.throws(
+    () => assertSafeYamlPatch('prefix: Do not finish with a plain text answer: only the tool call counts.'),
+    /unquoted YAML value contains ": "/,
+  )
+})
+
 test('H3/L2: createDshSubagentRunner pre-registers childId, aborts in-flight result, and survives throwing dispose', async () => {
   const seen = []
   let receivedSpec = null
