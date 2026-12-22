@@ -2,7 +2,15 @@
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
-import { StewardStore, contentSha256, resolveWorkspaceScope } from './store.js'
+import {
+  StewardStore,
+  captureCodeAnchors,
+  contentSha256,
+  redactSecrets,
+  resolveWorkspaceScope,
+  verifyEntryAnchors,
+} from './store.js'
+import { MAX_PROPOSAL_CONTENT_CHARS, MAX_PROPOSAL_TITLE_CHARS } from './types.js'
 import { recallMemories, formatStableSkeleton, formatTurnRecall } from './retrieval.js'
 import {
   stripAuthorBias,
@@ -43,6 +51,37 @@ function normalizeConfig(raw) {
 }
 
 /**
+ * Resolve isolated workspace/session scope and canonical workspace root for an agent.
+ * Returns `{ scope: null, workspaceRoot: null }` for blind-review subagents or unidentifiable callers.
+ * @param {any} ctx
+ * @param {any} agent
+ * @param {Set<string>} blindReviewSessions
+ * @param {string} [reviewerPreset]
+ * @returns {{ scope: string | null, workspaceRoot: string | null }}
+ */
+export function resolveAgentContext(ctx, agent, blindReviewSessions, reviewerPreset = DEFAULT_REVIEWER_PRESET) {
+  const agentId = typeof agent?.id === 'string' ? agent.id.trim() : ''
+  if (agentId && blindReviewSessions?.has(agentId)) return { scope: null, workspaceRoot: null }
+  if (reviewerPreset) {
+    const directPreset = agent?.agentPreset ?? agent?.preset
+    if (directPreset === reviewerPreset) return { scope: null, workspaceRoot: null }
+    const sessionPreset = agent?.session ? ctx?.get?.('agentPresets')?.presetForSession?.(agent.session) : null
+    if (sessionPreset === reviewerPreset) return { scope: null, workspaceRoot: null }
+  }
+  const wd = ctx?.get?.('workingDirectory')
+  const cwdRaw = agent?.session
+    ? (wd?.host?.(agent.session)?.cwd ?? wd?.get?.(agent.session))
+    : undefined
+  const cwd = typeof cwdRaw === 'string' && cwdRaw.trim() ? cwdRaw.trim() : ''
+  if (cwd) {
+    const { scope, root } = resolveWorkspaceScope(cwd)
+    return { scope, workspaceRoot: root }
+  }
+  if (agentId) return { scope: `session:${agentId}`, workspaceRoot: null }
+  return { scope: null, workspaceRoot: null }
+}
+
+/**
  * Resolve isolated workspace/session scope for an agent.
  * Returns `null` for blind-review subagents or unidentifiable callers (never falls back to `'global'`).
  * @param {any} ctx
@@ -52,22 +91,7 @@ function normalizeConfig(raw) {
  * @returns {string | null}
  */
 export function resolveAgentScope(ctx, agent, blindReviewSessions, reviewerPreset = DEFAULT_REVIEWER_PRESET) {
-  const agentId = typeof agent?.id === 'string' ? agent.id.trim() : ''
-  if (agentId && blindReviewSessions?.has(agentId)) return null
-  if (reviewerPreset) {
-    const directPreset = agent?.agentPreset ?? agent?.preset
-    if (directPreset === reviewerPreset) return null
-    const sessionPreset = agent?.session ? ctx?.get?.('agentPresets')?.presetForSession?.(agent.session) : null
-    if (sessionPreset === reviewerPreset) return null
-  }
-  const wd = ctx?.get?.('workingDirectory')
-  const cwdRaw = agent?.session
-    ? (wd?.host?.(agent.session)?.cwd ?? wd?.get?.(agent.session))
-    : undefined
-  const cwd = typeof cwdRaw === 'string' && cwdRaw.trim() ? cwdRaw.trim() : ''
-  if (cwd) return resolveWorkspaceScope(cwd).scope
-  if (agentId) return `session:${agentId}`
-  return null
+  return resolveAgentContext(ctx, agent, blindReviewSessions, reviewerPreset).scope
 }
 
 /**
@@ -204,7 +228,7 @@ export function apply(ctx, rawConfig = {}) {
         return decision
       }
       try {
-        const callerScope = resolveAgentScope(ctx, payload?.agent, blindReviewSessions, config.reviewerPreset)
+        const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, payload?.agent, blindReviewSessions, config.reviewerPreset)
         if (!callerScope) return decision
         const dMsgs = Array.isArray(decision.messages) ? decision.messages : []
         if (dMsgs.some((m) => m?.source?.kind === RECALL_SOURCE_KIND)) return decision
@@ -215,10 +239,13 @@ export function apply(ctx, rawConfig = {}) {
           topK: config.recallTopK,
           maxChars: config.recallMaxChars,
           recordHits: false,
+          workspaceRoot,
+          persistStaleOnDrift: true,
         })
         if (!recalled.text) return decision
 
-        if (recalled.items.length) store.recordHit(recalled.items.map((r) => r.entry.id))
+        const freshIds = recalled.items.filter((r) => r.anchorStatus !== 'drifted').map((r) => r.entry.id)
+        if (freshIds.length) store.recordHit(freshIds)
         const recallMsg = {
           id: randomUUID(),
           role: 'user',
@@ -253,7 +280,7 @@ export function apply(ctx, rawConfig = {}) {
         },
         output: { schema: { type: 'object' }, render: renderJson },
         async execute(args, exec) {
-          const callerScope = resolveAgentScope(ctx, exec?.agent, blindReviewSessions, config.reviewerPreset)
+          const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, exec?.agent, blindReviewSessions, config.reviewerPreset)
           if (!callerScope) {
             return { results: [], degradedLevel: 'none', tagEnergies: 0, denied: true, reason: 'unable to resolve caller scope' }
           }
@@ -269,6 +296,8 @@ export function apply(ctx, rawConfig = {}) {
             topK,
             includeStale: Boolean(args.includeStale),
             recordHits: true,
+            workspaceRoot,
+            persistStaleOnDrift: true,
           })
           return { ...out, results: out.results.map((r) => ({ ...r, entry: toJsonEntry(r.entry) })) }
         },
@@ -283,7 +312,7 @@ export function apply(ctx, rawConfig = {}) {
         },
         output: { schema: { type: 'object' }, render: renderJson },
         async execute(args, exec) {
-          const callerScope = resolveAgentScope(ctx, exec?.agent, blindReviewSessions, config.reviewerPreset)
+          const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, exec?.agent, blindReviewSessions, config.reviewerPreset)
           if (!callerScope) {
             return { found: false, entry: null, denied: true, reason: 'unable to resolve caller scope' }
           }
@@ -293,13 +322,14 @@ export function apply(ctx, rawConfig = {}) {
           if (!allowed.includes(entry.scope)) {
             return { found: false, entry: null, denied: true, reason: 'cross-scope access denied' }
           }
-          return { found: true, entry: toJsonEntry(entry) }
+          const anchorVerification = verifyEntryAnchors(entry, workspaceRoot)
+          return { found: true, entry: toJsonEntry(entry), anchorVerification }
         },
       },
       {
         name: 'steward_propose',
         deferLoading: true,
-        description: 'Propose a workspace-scoped memory candidate for offline review. Rejects direct active and global writes.',
+        description: 'Propose a workspace-scoped memory candidate for offline review. Store only non-discoverable pitfalls, non-obvious "why" constraints, preferences, and future plans — never copy directory trees or implementation details readable directly from code. Attach repo-relative citedFiles for claims/pitfalls tied to current codebase behavior; omit citedFiles for user preferences, personal context, or future plans/goals. Rejects direct active/global writes and raw secrets.',
         parameters: {
           type: 'object', additionalProperties: false, required: ['kind', 'title', 'content'],
           properties: {
@@ -308,6 +338,7 @@ export function apply(ctx, rawConfig = {}) {
             content: { type: 'string' },
             scope: { type: 'string' },
             tags: { type: 'array', items: { type: 'string' } },
+            citedFiles: { type: 'array', items: { type: 'string' } },
             sourceRef: { type: 'string' },
             status: { type: 'string' },
           },
@@ -317,7 +348,7 @@ export function apply(ctx, rawConfig = {}) {
           if (args?.status !== undefined && args.status !== 'candidate') {
             throw new Error(`steward_propose only accepts status 'candidate' (received '${String(args.status)}')`)
           }
-          const callerScope = resolveAgentScope(ctx, exec?.agent, blindReviewSessions, config.reviewerPreset)
+          const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, exec?.agent, blindReviewSessions, config.reviewerPreset)
           if (!callerScope) {
             return { entry: null, deduplicated: false, denied: true, reason: 'unable to resolve caller scope' }
           }
@@ -327,6 +358,31 @@ export function apply(ctx, rawConfig = {}) {
           }
           const title = String(args.title).trim()
           const content = String(args.content).trim()
+          if (!title || title.length > MAX_PROPOSAL_TITLE_CHARS) {
+            return { entry: null, deduplicated: false, denied: true, reason: `title must be 1..${MAX_PROPOSAL_TITLE_CHARS} characters` }
+          }
+          if (!content || content.length > MAX_PROPOSAL_CONTENT_CHARS) {
+            return { entry: null, deduplicated: false, denied: true, reason: `content must be 1..${MAX_PROPOSAL_CONTENT_CHARS} characters` }
+          }
+          if (redactSecrets(title) !== title || redactSecrets(content) !== content) {
+            return { entry: null, deduplicated: false, denied: true, reason: 'secret material detected in proposal; redact before proposing' }
+          }
+
+          let codeAnchors
+          let gitRev = null
+          const rawCited = Array.isArray(args?.citedFiles) ? args.citedFiles : []
+          if (rawCited.length > 0) {
+            if (!workspaceRoot) {
+              return { entry: null, deduplicated: false, denied: true, reason: 'citedFiles requires a workspace directory' }
+            }
+            const captured = captureCodeAnchors(workspaceRoot, rawCited)
+            if (captured.rejected.length > 0) {
+              return { entry: null, deduplicated: false, denied: true, reason: 'invalid citedFiles', rejected: captured.rejected }
+            }
+            codeAnchors = captured.anchors
+            gitRev = captured.gitRev
+          }
+
           const sha256 = contentSha256(`${title}\n${content}`)
           const existing = store.getEntryBySha(callerScope, sha256)
           if (existing && existing.status !== 'candidate') {
@@ -342,8 +398,13 @@ export function apply(ctx, rawConfig = {}) {
             tags: Array.isArray(args.tags) ? args.tags : [],
             sourceRef: typeof args.sourceRef === 'string' ? args.sourceRef : 'agent:steward_propose',
             locked: false,
+            ...(codeAnchors !== undefined ? { codeAnchors, gitRev } : {}),
           }))
-          return { ...res, entry: toJsonEntry(res.entry) }
+          const warnings = []
+          if (callerScope.startsWith('ws:') && ['fact', 'rule', 'pitfall'].includes(args.kind) && !rawCited.length) {
+            warnings.push('proposed without citedFiles; if this describes current codebase behavior or pitfalls, attach repo-relative citedFiles for drift detection (omit citedFiles for user preferences, personal context, or future plans)')
+          }
+          return { ...res, entry: toJsonEntry(res.entry), ...(warnings.length ? { warnings } : {}) }
         },
       },
       {

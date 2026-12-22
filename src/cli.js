@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
-import { StewardStore, resolveWorkspaceScope } from './store.js'
+import { StewardStore, captureCodeAnchors, resolveWorkspaceScope } from './store.js'
 import { recallMemories } from './retrieval.js'
 import { stripAuthorBias } from './blind-review.js'
 
@@ -80,8 +80,9 @@ function resolveCliScope(flags, fallback) {
 const USAGE = [
   'Usage: steward-core [--db <path>] <command> [options]',
   '  scope [--cwd <path>] | status | search <query> [--scope s | --cwd p] | import-skills <dir> [--scope s | --cwd p]',
-  '  sleep | pending [--scope s | --cwd p] | approve <id> [--eval <json>] [--require-eval] [--force] | reject <id>',
-  '  supersede <oldId> --title --content [--scope s | --cwd p] | add-digest [--scope s | --cwd p] --period --summary',
+  '  verify --cwd <path> [--apply] [--include-stale] | sleep [--cwd <path>]',
+  '  pending [--scope s | --cwd p] | approve <id> [--eval <json>] [--require-eval] [--force] | reject <id>',
+  '  supersede <oldId> --title --content [--scope s | --cwd p] [--cited-files f1,f2] | add-digest [--scope s | --cwd p] --period --summary',
   '  review --goal [--diff-file|--git-diff] [--rubric] [--raw-file]',
 ].join('\n')
 
@@ -125,16 +126,29 @@ export function main(argv) {
         const query = positional.slice(1).join(' ').trim()
         if (!query) throw new Error('search requires a query')
         const explicitScope = str(flags, 'scope').trim()
+        const cwd = str(flags, 'cwd').trim()
         const targetScope = explicitScope || resolveCliScope(flags, 'global')
         const scopes = explicitScope
           ? [explicitScope]
           : (targetScope === 'global' ? ['global'] : [targetScope, 'global'])
+        const workspaceRoot = cwd ? resolveWorkspaceScope(cwd).root : null
         printJson(recallMemories(store, query, {
           scope: targetScope,
           scopes,
           topK: Math.max(1, Math.trunc(num(flags, 'top-k', 5))),
           includeStale: Boolean(flags['include-stale']),
           recordHits: false,
+          workspaceRoot,
+          persistStaleOnDrift: false,
+        }))
+        return 0
+      }
+      case 'verify': {
+        const cwd = str(flags, 'cwd').trim()
+        if (!cwd) throw new Error('verify requires --cwd <path>')
+        printJson(store.verifyWorkspaceAnchors(cwd, {
+          apply: Boolean(flags.apply),
+          includeStale: Boolean(flags['include-stale']),
         }))
         return 0
       }
@@ -146,9 +160,15 @@ export function main(argv) {
         printJson(store.importSkillsFromDir(dirPath, { scope: resolveCliScope(flags, 'global'), status }))
         return 0
       }
-      case 'sleep':
-        printJson(store.sleepMaintenance({ daysStale: num(flags, 'days-stale', 30), daysArchive: num(flags, 'days-archive', 90) }))
+      case 'sleep': {
+        const cwd = str(flags, 'cwd').trim()
+        printJson(store.sleepMaintenance({
+          daysStale: num(flags, 'days-stale', 30),
+          daysArchive: num(flags, 'days-archive', 90),
+          workspaceRoot: cwd ? resolveWorkspaceScope(cwd).root : null,
+        }))
         return 0
+      }
       case 'pending': {
         const scope = resolveCliScope(flags, '') || undefined
         const entries = store.listEntries({ status: 'candidate', scope, limit: Math.max(1, Math.trunc(num(flags, 'limit', 100))) })
@@ -197,12 +217,25 @@ export function main(argv) {
         const oldEntry = store.getEntry(oldId)
         if (!oldEntry) throw new Error(`Entry not found: ${oldId}`)
         const targetScope = resolveCliScope(flags, oldEntry.scope)
+        const citedList = splitList(str(flags, 'cited-files'))
+        let anchorProps = {}
+        if (citedList.length > 0) {
+          const cwd = str(flags, 'cwd').trim()
+          if (!cwd) throw new Error('supersede --cited-files requires --cwd <path>')
+          const captured = captureCodeAnchors(cwd, citedList)
+          if (captured.rejected.length > 0) {
+            process.stderr.write(`Invalid --cited-files: ${JSON.stringify(captured.rejected)}\n`)
+            return 1
+          }
+          anchorProps = { codeAnchors: captured.anchors, gitRev: captured.gitRev }
+        }
         printJson(store.supersedeEntry(oldId, {
           kind: str(flags, 'kind', oldEntry.kind),
           scope: targetScope,
           title,
           content,
           tags: splitList(str(flags, 'tags')),
+          ...anchorProps,
         }))
         return 0
       }

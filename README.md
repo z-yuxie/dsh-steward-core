@@ -1,6 +1,6 @@
 # @local/dsh-steward-core
 
-极简零依赖的 DeepSeek Harness（`0.3.0-rc.4`）跨会话记忆、离线沉淀与独立跨家族剥离 CoT 审查插件（`v0.2.1`）。
+极简零依赖的 DeepSeek Harness（`0.3.0-rc.4`）跨会话记忆、离线沉淀与独立跨家族剥离 CoT 审查插件（`v0.2.2`）。
 
 - **零外部运行时依赖**：纯现代 ESM `.js` + `// @ts-check` JSDoc，直接使用 Node `v24.22.x` 原生 `node:sqlite`。
 - **单库双态、克制边界**：宿主插件只做零 LLM 的**无状态单回合召回**、只读 `global` 共享骨架与严格隔离的工作区提案；所有生命周期收敛、评估审批与通用技能导入均在离线 CLI 完成。
@@ -22,7 +22,13 @@ dsh plugin --profile desktop add /path/to/dsh-steward-core
 - 环境变量 `DSH_STEWARD_DB` 优先；
 - 否则为 `<DSH_HOME || ~/.dsh>/steward/memory.db`。
 
-## v0.2.1 核心配置与两层作用域模型
+### 升级说明（`v0.2.1` → `v0.2.2`）
+
+- **本地路径安装（`link:`）**：无需重装，拉取/更新源码后**完全退出并重启 DSH Desktop** 即可生效。
+- **GitHub 安装（`github:`）**：执行更新/重新 `dsh plugin --profile desktop add github:z-yuxie/dsh-steward-core` 后重启 DSH Desktop。
+- **SQLite 数据库**：`v0.2.2` 启动时自动通过 `PRAGMA table_info(entries)` 幂等补充 `code_anchors` 与 `git_rev` 列，旧库原地零损耗升级。
+
+## v0.2.2 核心配置与两层作用域模型
 
 插件采用**两层正交作用域**：
 
@@ -58,9 +64,9 @@ config:
 
 | 工具 | 作用 |
 | --- | --- |
-| `steward_search` | 混合检索本地记忆与技能（FTS5 + bigram + 2 跳标签传播）；工作区可只读检索本工作区与 `global`，跨项目查询返回 `denied: true` |
-| `steward_load` | 按 `id` 读取单条完整记忆或技能；跨项目条目返回 `{ found: false, entry: null, denied: true }` |
-| `steward_propose` | 向**当前工作区**提交候选条目（**强制 `status: 'candidate'`**，禁止直写 `active`、禁止写 `global` 或其他项目）；已有非 `candidate` 条目直接拒绝降级且零元数据改动 |
+| `steward_search` | 混合检索本地记忆与技能（FTS5 + bigram + 2 跳标签传播）；工作区可只读检索本工作区与 `global`，跨项目查询返回 `denied: true`；对带代码锚点条目自动执行 O(1) SHA-256 校验，漂移条目降权并自动标 `stale` |
+| `steward_load` | 按 `id` 读取单条完整记忆或技能；跨项目条目返回 `{ found: false, entry: null, denied: true }`；附带只读 `anchorVerification` |
+| `steward_propose` | 向**当前工作区**提交候选条目（**强制 `status: 'candidate'`**，禁止直写 `active`、禁止写 `global` 或其他项目）；仅沉淀非显而易见的坑点/约束/经验（拒绝原文凭据与超长内容）；支持传入 repo 相对路径 `citedFiles`（如 `src/store.js:58-72` 或 `src/store.js#symbol`）绑定 SHA-256 与 Git HEAD；已有非 `candidate` 条目直接拒绝降级且零元数据改动 |
 | `steward_blind_review` | **独立结构化审查工具（非不可绕过的写操作硬门控）**。通过只读 `spawn` 子代理执行无父历史审查；模型无法自传 `allowSameFamily` 豁免。无跨家族模型且宿主未开 `allowSameFamilyAdvisory` 返回 `INCONCLUSIVE`；同家族降级无缺陷时返回 `ADVISORY_PASS` |
 
 ## 离线复盘 CLI（`steward-core`）
@@ -80,19 +86,22 @@ steward-core import-skills ./.agents/skills --status active
 # 或导入到指定工作区私有层
 steward-core import-skills ./.agents/skills --cwd /path/to/repo --status active
 
-# 检索（支持 --cwd 自动叠加 global，或 --scope 指定单一 scope）
+# 检索（支持 --cwd 自动叠加 global 并只读校验代码锚点，或 --scope 指定单一 scope）
 steward-core search "sqlite wal" --cwd /path/to/repo --top-k 5
 
-# 离线睡眠维护（衰减/归档 + 标签残差重算）
-steward-core sleep --days-stale 30 --days-archive 90
+# 校验工作区代码锚点（默认只读预览，加 --apply 将漂移条目降为 stale）
+steward-core verify --cwd /path/to/repo --apply
+
+# 离线睡眠维护（衰减/归档 + 标签残差重算；传 --cwd 同步执行锚点失效降级）
+steward-core sleep --cwd /path/to/repo --days-stale 30 --days-archive 90
 
 # 候选审批（仅允许 candidate，或 --force 配合 disputed；严禁复活 archived/superseded）
 steward-core pending --cwd /path/to/repo
 steward-core approve <id> --eval eval.json --require-eval
 steward-core reject <id>
 
-# 原子覆写旧规则（不传 --scope / --cwd 时自动继承旧条目原 scope 与 kind）
-steward-core supersede <oldId> --title "新规则" --content "新内容"
+# 原子覆写旧规则（不传 --scope / --cwd 时自动继承旧条目原 scope 与 kind；可选 --cited-files 重绑锚点）
+steward-core supersede <oldId> --title "新规则" --content "新内容" --cwd /path/to/repo --cited-files src/store.js,src/retrieval.js
 
 # 写入稳定时间线骨架摘要（global 骨架对所有工作区只读可见）
 steward-core add-digest --period 2026-W51 --summary "本周核心架构决策..."
@@ -105,9 +114,12 @@ steward-core review --goal "核验 SQLite WAL 改动" --git-diff --rubric "安�
 
 1. **移除前台原始命令行采集（`capturePitfalls`）**：正则黑名单脱敏永远无法彻底杜绝业务 token/私有 URL 泄漏，且 DSH 本身已记录完整会话日志。`v0.2.1` 直接移除 `tools/result` 前台报错采集监听，踩坑经验改由主动 `steward_propose` 或离线 CLI 录入。
 2. **审查工具 ≠ 强制安全门控**：宿主内 tool 无法阻止未调用它的写操作；需要硬门控请绑定 Git hook / CI 或独立外层控制面。
-3. **无状态单回合召回**：基于 DSH `MessageSourceMap` 原生可扩展 `source.kind` 语义，使用 `source: { kind: 'steward-core:recall', form: 'recall' }`，不再仿造 `agent-loop` 内部 `runtime-context` 私有格式，也不维护跨轮内存缓存，天然零黏滞；所有召回均包裹 `<steward-memory trust="reference-only">...</steward-memory>`。
-4. **严格纵深隔离**：盲审子代理同时受 `steward-blind-reviewer`（`complete: true`, `includeRuntimeContext: false`, `allow: []`）与真实 `SubagentActivation.childId` 追踪（`blindReviewSessions`）双重隔离，零共享记忆注入。
-5. **精确版本锁定与 LIFO 卸载**：`engines.dsh` 精确锁定已验证版本 `0.3.0-rc.4`；所有资源注册折叠于单个 Cordis generator `ctx.effect` 内。
+3. **无状态单回合召回 + 双真理源边界**：基于 DSH `MessageSourceMap` 原生可扩展 `source.kind` 语义，使用 `source: { kind: 'steward-core:recall', form: 'recall' }`，不再仿造 `agent-loop` 内部 `runtime-context` 私有格式，也不维护跨轮内存缓存，天然零黏滞；所有召回均包裹 `<steward-memory trust="reference-only">...</steward-memory>`，显式区分两类记忆：
+   - **有代码锚点的现状事实/坑点（`codeAnchors` 非空）**：视为易失二级缓存，与当前仓库代码或测试冲突时一律以当前代码为准；
+   - **无锚点的偏好、C 端个人背景与未来计划/目标（`codeAnchors` 为空）**：不参与文件哈希失活，作为用户意图/偏好记忆优先保留，直到被用户显式更新或 `supersede`。
+4. **代码锚定与读取时哈希失效（零子进程）**：需要跟随代码演进的工程记忆可绑定 repo 相对路径 `codeAnchors`（全文件 SHA-256 + 可选 symbol）与纯 `node:fs` 读取的 `gitRev`。召回前做 O(1) 同库作用域校验：文件修改/缺失/越界时，非锁定 `active` 条目自动降为 `stale`、打分 ×0.35、不刷新命中计数，并显式标注 `STALE:code-changed(...)`（`locked` 条目保持 `active` 并标注 `CODE-CHANGED(...)`）。无锚点条目不受代码改动影响。
+5. **严格纵深隔离**：盲审子代理同时受 `steward-blind-reviewer`（`complete: true`, `includeRuntimeContext: false`, `allow: []`）与真实 `SubagentActivation.childId` 追踪（`blindReviewSessions`）双重隔离，零共享记忆注入。
+6. **精确版本锁定与 LIFO 卸载**：`engines.dsh` 精确锁定已验证版本 `0.3.0-rc.4`；所有资源注册折叠于单个 Cordis generator `ctx.effect` 内。
 
 ## 测试
 

@@ -1,9 +1,16 @@
 // @ts-check
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
-import { basename, dirname, extname, join, posix, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ENTRY_KINDS, ENTRY_STATUSES, IMMUNE_DECAY_KINDS, MAX_TAGS_PER_ENTRY } from './types.js';
+import {
+  ENTRY_KINDS,
+  ENTRY_STATUSES,
+  IMMUNE_DECAY_KINDS,
+  MAX_ANCHORS_PER_ENTRY,
+  MAX_ANCHOR_FILE_BYTES,
+  MAX_TAGS_PER_ENTRY,
+} from './types.js';
 
 const MAX_NEIGHBORS = 24;
 const MS_DAY = 86_400_000;
@@ -160,13 +167,300 @@ const dot = (a, b) => a.reduce((s, v, i) => s + v * b[i], 0);
 /** @param {Float32Array} a @returns {number} */
 const norm = (a) => Math.sqrt(dot(a, a));
 
+const GIT_SHA_RE = /^[0-9a-f]{40}$/i;
+
+/**
+ * Parse a repo-relative cited file spec such as `src/store.js`, `src/store.js:L58-L72`,
+ * or `src/store.js#resolveWorkspaceScope`. Rejects absolute paths, drive letters, NUL bytes, and `..`.
+ * @param {string} raw
+ * @returns {{ ok: true, path: string, symbol?: string } | { ok: false, reason: string }}
+ */
+export function parseCitedFileSpec(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) return { ok: false, reason: 'empty path' };
+  if (trimmed.includes('\0')) return { ok: false, reason: 'invalid NUL byte in path' };
+
+  let pathPart = trimmed;
+  let symbol = '';
+  const hashIdx = pathPart.indexOf('#');
+  if (hashIdx !== -1) {
+    symbol = pathPart.slice(hashIdx + 1).trim();
+    pathPart = pathPart.slice(0, hashIdx).trim();
+  }
+  pathPart = pathPart.replace(/:L?\d+(?:-L?\d+)?$/i, '').trim();
+  if (!pathPart) return { ok: false, reason: 'empty path' };
+  if (/^[a-zA-Z]:/.test(pathPart) || pathPart.startsWith('/') || pathPart.startsWith('\\')) {
+    return { ok: false, reason: 'absolute paths are not allowed' };
+  }
+
+  const normalized = pathPart.replace(/\\/g, '/');
+  const rawSegs = normalized.split('/');
+  const cleanSegs = [];
+  for (const seg of rawSegs) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') return { ok: false, reason: 'path traversal (..) is not allowed' };
+    cleanSegs.push(seg);
+  }
+  if (!cleanSegs.length) return { ok: false, reason: 'empty path' };
+  const relPath = cleanSegs.join('/');
+  return symbol ? { ok: true, path: relPath, symbol } : { ok: true, path: relPath };
+}
+
+/**
+ * Sanitize an array of CodeAnchor objects read from DB or caller input.
+ * @param {unknown} input
+ * @returns {import('./types.js').CodeAnchor[]}
+ */
+function sanitizeCodeAnchors(input) {
+  if (!Array.isArray(input)) return [];
+  /** @type {import('./types.js').CodeAnchor[]} */
+  const out = [];
+  const seen = new Set();
+  for (const item of input) {
+    if (out.length >= MAX_ANCHORS_PER_ENTRY) break;
+    if (!item || typeof item !== 'object') continue;
+    const rec = /** @type {Record<string, unknown>} */ (item);
+    const parsed = parseCitedFileSpec(typeof rec.path === 'string' ? rec.path : '');
+    const sha = typeof rec.sha256 === 'string' ? rec.sha256.trim().toLowerCase() : '';
+    if (!parsed.ok || !sha || seen.has(parsed.path)) continue;
+    seen.add(parsed.path);
+    const sym = typeof rec.symbol === 'string' && rec.symbol.trim()
+      ? rec.symbol.trim()
+      : parsed.symbol;
+    out.push(sym ? { path: parsed.path, sha256: sha, symbol: sym } : { path: parsed.path, sha256: sha });
+  }
+  return out;
+}
+
+/**
+ * @param {unknown} raw
+ * @returns {import('./types.js').CodeAnchor[]}
+ */
+function parseCodeAnchors(raw) {
+  if (Array.isArray(raw)) return sanitizeCodeAnchors(raw);
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  try {
+    return sanitizeCodeAnchors(JSON.parse(raw));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Read current Git HEAD commit SHA using pure `node:fs` (zero subprocess spawn).
+ * Handles standard `.git` directories, worktree `gitdir:` files, `commondir`, and `packed-refs`.
+ * @param {string} workspaceRoot
+ * @returns {string | null}
+ */
+export function readGitHeadRev(workspaceRoot) {
+  try {
+    const dotGit = join(workspaceRoot, '.git');
+    if (!existsSync(dotGit)) return null;
+    const dotGitStat = statSync(dotGit);
+    let gitDir = dotGit;
+    if (dotGitStat.isFile()) {
+      const content = readFileSync(dotGit, 'utf8');
+      const m = content.match(/^gitdir:\s*(.+)$/mi);
+      if (!m) return null;
+      gitDir = resolve(workspaceRoot, m[1].trim());
+    } else if (!dotGitStat.isDirectory()) {
+      return null;
+    }
+
+    let commonDir = gitDir;
+    const commonDirFile = join(gitDir, 'commondir');
+    if (existsSync(commonDirFile) && statSync(commonDirFile).isFile()) {
+      const relCommon = readFileSync(commonDirFile, 'utf8').trim();
+      if (relCommon) commonDir = resolve(gitDir, relCommon);
+    }
+
+    const headFile = join(gitDir, 'HEAD');
+    if (!existsSync(headFile) || !statSync(headFile).isFile()) return null;
+    const headRaw = readFileSync(headFile, 'utf8').trim();
+    if (GIT_SHA_RE.test(headRaw)) return headRaw.toLowerCase();
+
+    const refMatch = headRaw.match(/^ref:\s*(.+)$/i);
+    if (!refMatch) return null;
+    const refName = refMatch[1].trim();
+    if (!refName || refName.includes('..') || isAbsolute(refName) || refName.includes('\\')) return null;
+
+    const refCandidates = [join(gitDir, refName)];
+    if (commonDir !== gitDir) refCandidates.push(join(commonDir, refName));
+    for (const candidate of refCandidates) {
+      if (existsSync(candidate) && statSync(candidate).isFile()) {
+        const sha = readFileSync(candidate, 'utf8').trim();
+        if (GIT_SHA_RE.test(sha)) return sha.toLowerCase();
+      }
+    }
+
+    const packedRefs = join(commonDir, 'packed-refs');
+    if (existsSync(packedRefs) && statSync(packedRefs).isFile()) {
+      const lines = readFileSync(packedRefs, 'utf8').split(/\r?\n/);
+      for (const line of lines) {
+        if (!line || line.startsWith('#') || line.startsWith('^')) continue;
+        const parts = line.trim().split(/\s+/);
+        if (parts.length >= 2 && parts[1] === refName && GIT_SHA_RE.test(parts[0])) {
+          return parts[0].toLowerCase();
+        }
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Compute full SHA-256 hex digest of a workspace-contained file (rejects symlink escapes, dirs, oversized files).
+ * @param {string} workspaceRoot
+ * @param {string} relPath
+ * @param {Map<string, any>} [cache]
+ * @returns {{ ok: true, sha256: string } | { ok: false, reason: 'missing' | 'invalid' }}
+ */
+export function hashWorkspaceFile(workspaceRoot, relPath, cache) {
+  const rootKey = `__root__:${workspaceRoot}`;
+  let realRoot = cache?.get(rootKey);
+  if (realRoot === undefined) {
+    try {
+      realRoot = realpathSync(workspaceRoot);
+    } catch {
+      return { ok: false, reason: 'invalid' };
+    }
+    cache?.set(rootKey, realRoot);
+  }
+  const fileKey = `__file__:${realRoot}\0${relPath}`;
+  if (cache?.has(fileKey)) return cache.get(fileKey);
+
+  const parsed = parseCitedFileSpec(relPath);
+  if (!parsed.ok) {
+    /** @type {{ ok: false, reason: 'invalid' }} */
+    const bad = { ok: false, reason: 'invalid' };
+    cache?.set(fileKey, bad);
+    return bad;
+  }
+
+  let realTarget;
+  try {
+    realTarget = realpathSync(resolve(realRoot, parsed.path));
+  } catch (err) {
+    const code = err && typeof err === 'object' ? /** @type {any} */ (err).code : '';
+    /** @type {{ ok: false, reason: 'missing' | 'invalid' }} */
+    const miss = { ok: false, reason: code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'invalid' };
+    cache?.set(fileKey, miss);
+    return miss;
+  }
+
+  const rel = relative(realRoot, realTarget);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+    /** @type {{ ok: false, reason: 'invalid' }} */
+    const escaped = { ok: false, reason: 'invalid' };
+    cache?.set(fileKey, escaped);
+    return escaped;
+  }
+
+  try {
+    const st = statSync(realTarget);
+    if (!st.isFile() || st.size > MAX_ANCHOR_FILE_BYTES) {
+      /** @type {{ ok: false, reason: 'invalid' }} */
+      const badFile = { ok: false, reason: 'invalid' };
+      cache?.set(fileKey, badFile);
+      return badFile;
+    }
+    const sha256 = createHash('sha256').update(readFileSync(realTarget)).digest('hex');
+    /** @type {{ ok: true, sha256: string }} */
+    const okRes = { ok: true, sha256 };
+    cache?.set(fileKey, okRes);
+    return okRes;
+  } catch {
+    /** @type {{ ok: false, reason: 'invalid' }} */
+    const errRes = { ok: false, reason: 'invalid' };
+    cache?.set(fileKey, errRes);
+    return errRes;
+  }
+}
+
+/**
+ * Capture SHA-256 code anchors and current Git HEAD revision for a list of repo-relative cited files.
+ * @param {string} workspaceRoot
+ * @param {string[]} citedFiles
+ * @returns {{ anchors: import('./types.js').CodeAnchor[], rejected: Array<{ raw: string, reason: string }>, gitRev: string | null, root: string }}
+ */
+export function captureCodeAnchors(workspaceRoot, citedFiles) {
+  const { root } = resolveWorkspaceScope(workspaceRoot);
+  /** @type {import('./types.js').CodeAnchor[]} */
+  const anchors = [];
+  /** @type {Array<{ raw: string, reason: string }>} */
+  const rejected = [];
+  if (!existsSync(root)) {
+    return { anchors, rejected: [{ raw: String(workspaceRoot ?? ''), reason: 'workspace root does not exist' }], gitRev: null, root };
+  }
+  const seen = new Set();
+  const cache = new Map();
+  for (const rawItem of Array.isArray(citedFiles) ? citedFiles : []) {
+    const raw = String(rawItem ?? '');
+    const parsed = parseCitedFileSpec(raw);
+    if (!parsed.ok) {
+      rejected.push({ raw, reason: parsed.reason });
+      continue;
+    }
+    if (seen.has(parsed.path)) continue;
+    if (seen.size >= MAX_ANCHORS_PER_ENTRY) {
+      rejected.push({ raw, reason: 'exceeds max anchors' });
+      continue;
+    }
+    seen.add(parsed.path);
+    const hashed = hashWorkspaceFile(root, parsed.path, cache);
+    if (!hashed.ok) {
+      rejected.push({ raw, reason: hashed.reason });
+      continue;
+    }
+    anchors.push(parsed.symbol
+      ? { path: parsed.path, sha256: hashed.sha256, symbol: parsed.symbol }
+      : { path: parsed.path, sha256: hashed.sha256 });
+  }
+  return { anchors, rejected, gitRev: readGitHeadRev(root), root };
+}
+
+/**
+ * Verify a single entry's code anchors against a workspace directory.
+ * Enforces strict scope matching so repo A's files are never checked against repo B or `global` entries.
+ * @param {import('./types.js').MemoryEntry} entry
+ * @param {string | null | undefined} workspaceRoot
+ * @param {Map<string, any>} [hashCache]
+ * @returns {import('./types.js').AnchorVerification}
+ */
+export function verifyEntryAnchors(entry, workspaceRoot, hashCache) {
+  if (!entry?.codeAnchors?.length) return { status: 'none', drifted: [] };
+  if (!workspaceRoot) return { status: 'unverified', drifted: [] };
+  const { scope: wsScope, root: wsRoot } = resolveWorkspaceScope(workspaceRoot);
+  if (entry.scope !== wsScope) return { status: 'unverified', drifted: [] };
+  /** @type {import('./types.js').DriftedAnchor[]} */
+  const drifted = [];
+  for (const anchor of entry.codeAnchors) {
+    const parsed = parseCitedFileSpec(anchor.path);
+    if (!parsed.ok) {
+      drifted.push(anchor.symbol ? { path: anchor.path, reason: 'invalid', symbol: anchor.symbol } : { path: anchor.path, reason: 'invalid' });
+      continue;
+    }
+    const hashed = hashWorkspaceFile(wsRoot, parsed.path, hashCache);
+    if (!hashed.ok) {
+      const reason = hashed.reason === 'missing' ? 'missing' : 'invalid';
+      drifted.push(anchor.symbol ? { path: anchor.path, reason, symbol: anchor.symbol } : { path: anchor.path, reason });
+    } else if (hashed.sha256 !== anchor.sha256) {
+      drifted.push(anchor.symbol ? { path: anchor.path, reason: 'modified', symbol: anchor.symbol } : { path: anchor.path, reason: 'modified' });
+    }
+  }
+  return { status: drifted.length ? 'drifted' : 'fresh', drifted };
+}
+
 /** @param {Record<string, any>} r @param {string[]} tags @returns {import('./types.js').MemoryEntry} */
 function mapEntry(r, tags) {
   return {
     id: r.id, kind: r.kind, status: r.status, scope: r.scope, title: r.title, content: r.content,
     sha256: r.sha256, tags, sourceRef: r.source_ref || '', errorSignature: r.error_signature ?? null,
     embedding: deserializeEmbedding(r.embedding), modelSig: r.model_sig ?? null, locked: Boolean(r.locked),
-    supersedesId: r.supersedes_id ?? null, hits: Number(r.hits) || 0, lastHitAt: r.last_hit_at ?? null,
+    supersedesId: r.supersedes_id ?? null, codeAnchors: parseCodeAnchors(r.code_anchors),
+    gitRev: r.git_rev ?? null, hits: Number(r.hits) || 0, lastHitAt: r.last_hit_at ?? null,
     createdAt: Number(r.created_at), updatedAt: Number(r.updated_at),
   };
 }
@@ -217,7 +511,9 @@ CREATE TABLE IF NOT EXISTS entries (
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'global',
   title TEXT NOT NULL, content TEXT NOT NULL, search_text TEXT NOT NULL, sha256 TEXT NOT NULL,
   source_ref TEXT NOT NULL DEFAULT '', error_signature TEXT, embedding BLOB, model_sig TEXT,
-  locked INTEGER NOT NULL DEFAULT 0, supersedes_id TEXT, hits INTEGER NOT NULL DEFAULT 0,
+  locked INTEGER NOT NULL DEFAULT 0, supersedes_id TEXT,
+  code_anchors TEXT NOT NULL DEFAULT '[]', git_rev TEXT,
+  hits INTEGER NOT NULL DEFAULT 0,
   last_hit_at INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(scope, sha256)
 );
 CREATE INDEX IF NOT EXISTS idx_entries_scope_status ON entries(scope, status);
@@ -261,6 +557,15 @@ export class StewardStore {
     try {
       db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
       db.exec(SCHEMA_SQL);
+      const entryCols = new Set(
+        /** @type {Array<{ name: string }>} */ (db.prepare('PRAGMA table_info(entries)').all()).map((c) => c.name),
+      );
+      if (!entryCols.has('code_anchors')) {
+        db.exec("ALTER TABLE entries ADD COLUMN code_anchors TEXT NOT NULL DEFAULT '[]';");
+      }
+      if (!entryCols.has('git_rev')) {
+        db.exec('ALTER TABLE entries ADD COLUMN git_rev TEXT;');
+      }
       const existing = /** @type {{ sql: string } | undefined} */ (
         db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='entries_fts'").get()
       );
@@ -383,6 +688,8 @@ export class StewardStore {
       if (ex && input.preserveExistingStatus === true && (ex.status !== 'candidate' || Boolean(ex.locked))) {
         return { entry: this._hydrateEntry(ex), deduplicated: true, skippedMutation: true };
       }
+      const hasAnchors = input.codeAnchors !== undefined;
+      const anchorsJson = hasAnchors ? JSON.stringify(sanitizeCodeAnchors(input.codeAnchors)) : null;
       let id = ex?.id ?? input.id ?? randomUUID();
       if (ex) {
         const protectDowngrade = status === 'candidate'
@@ -391,19 +698,23 @@ export class StewardStore {
           ? ex.status
           : status;
         db.prepare(`UPDATE entries SET kind=?, status=?, title=?, content=?, search_text=?, source_ref=?,
-          error_signature=?, embedding=?, model_sig=?, locked=?, supersedes_id=?, updated_at=? WHERE id=?`).run(
+          error_signature=?, embedding=?, model_sig=?, locked=?, supersedes_id=?, code_anchors=?, git_rev=?, updated_at=? WHERE id=?`).run(
           input.kind, nextStatus, title, content, searchText,
           input.sourceRef ?? ex.source_ref, input.errorSignature !== undefined ? input.errorSignature : ex.error_signature,
           embBlob ?? ex.embedding ?? null, embBlob ? modelSig : (ex.model_sig ?? null),
           input.locked !== undefined ? (input.locked || ex.locked ? 1 : 0) : ex.locked,
-          input.supersedesId !== undefined ? input.supersedesId : ex.supersedes_id, now, id,
+          input.supersedesId !== undefined ? input.supersedesId : ex.supersedes_id,
+          hasAnchors ? anchorsJson : (ex.code_anchors ?? '[]'),
+          input.gitRev !== undefined ? input.gitRev : (ex.git_rev ?? null),
+          now, id,
         );
       } else {
         db.prepare(`INSERT INTO entries (id, kind, status, scope, title, content, search_text, sha256, source_ref,
-          error_signature, embedding, model_sig, locked, supersedes_id, hits, last_hit_at, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`).run(
+          error_signature, embedding, model_sig, locked, supersedes_id, code_anchors, git_rev, hits, last_hit_at, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`).run(
           id, input.kind, status, scope, title, content, searchText, sha256, input.sourceRef ?? '',
-          input.errorSignature ?? null, embBlob, modelSig, input.locked ? 1 : 0, input.supersedesId ?? null, now, now,
+          input.errorSignature ?? null, embBlob, modelSig, input.locked ? 1 : 0, input.supersedesId ?? null,
+          anchorsJson ?? '[]', input.gitRev ?? null, now, now,
         );
       }
       this._syncFts(id, title, content, searchText);
@@ -591,8 +902,48 @@ export class StewardStore {
     return { updated: allTags.length };
   }
 
+  /**
+   * Verify code-anchored entries belonging to `workspaceRoot`.
+   * When `apply` is true, drifted non-locked `active` entries are downgraded to `stale`.
+   * @param {string} workspaceRoot
+   * @param {{ apply?: boolean, includeStale?: boolean }} [opts]
+   */
+  verifyWorkspaceAnchors(workspaceRoot, { apply = false, includeStale = false } = {}) {
+    const { scope, root } = resolveWorkspaceScope(workspaceRoot);
+    const statuses = includeStale ? ['active', 'stale'] : ['active'];
+    const { entries } = this._loadRecallSnapshot([scope], statuses);
+    const hashCache = new Map();
+    let checked = 0;
+    let fresh = 0;
+    /** @type {string[]} */ const drifted = [];
+    /** @type {string[]} */ const markedStale = [];
+    /** @type {Array<{ id: string, title: string, status: string, locked: boolean, anchorStatus: import('./types.js').AnchorStatus, driftedAnchors: import('./types.js').DriftedAnchor[] }>} */
+    const details = [];
+    for (const entry of entries) {
+      if (!entry.codeAnchors.length) continue;
+      checked++;
+      const res = verifyEntryAnchors(entry, root, hashCache);
+      if (res.status === 'fresh') fresh++;
+      else if (res.status === 'drifted') {
+        drifted.push(entry.id);
+        if (apply && entry.status === 'active' && !entry.locked) {
+          if (this.setStatus(entry.id, 'stale')) markedStale.push(entry.id);
+        }
+      }
+      details.push({
+        id: entry.id,
+        title: entry.title,
+        status: entry.status,
+        locked: entry.locked,
+        anchorStatus: res.status,
+        driftedAnchors: res.drifted,
+      });
+    }
+    return { scope, root, checked, fresh, drifted, markedStale, details };
+  }
+
   /** @param {import('./types.js').SleepOptions} [opts] @returns {import('./types.js').SleepSummary} */
-  sleepMaintenance({ daysStale = 30, daysArchive = 90, nowMs = Date.now() } = {}) {
+  sleepMaintenance({ daysStale = 30, daysArchive = 90, nowMs = Date.now(), workspaceRoot = null } = {}) {
     const db = this._db();
     /** @type {string[]} */ const staled = [];
     /** @type {string[]} */ const archived = [];
@@ -610,8 +961,11 @@ export class StewardStore {
         }
       }
     });
+    const anchorStaled = workspaceRoot
+      ? this.verifyWorkspaceAnchors(workspaceRoot, { apply: true, includeStale: false }).markedStale
+      : [];
     const pendingCandidates = Number(/** @type {{ cnt: number }} */ (db.prepare("SELECT COUNT(*) AS cnt FROM entries WHERE status='candidate'").get()).cnt);
-    return { staled, archived, residualUpdated: this.recomputeTagResiduals().updated, pendingCandidates };
+    return { staled, archived, anchorStaled, residualUpdated: this.recomputeTagResiduals().updated, pendingCandidates };
   }
 
   /** @param {string} dirPath @param {{ scope?: string, status?: import('./types.js').EntryStatus }} [opts] @returns {import('./types.js').ImportSummary} */
