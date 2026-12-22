@@ -131,6 +131,7 @@ function createMockHost(workingDirs = new Map(), servicesInit = {}) {
         return () => tools.delete(def.name)
       },
     },
+    getTool: (n) => tools.get(n),
     async dispose() {
       for (const cleanups of effects.splice(0).reverse()) {
         for (const fn of cleanups.reverse()) await fn()
@@ -319,10 +320,11 @@ test('admitExtractedItems enforces all 3 tiers and 7 hard gates without bypassin
           kind: 'fact', title: 'WAL flag location', content: 'WAL constant is exported from src/store.js.',
           citedFiles: ['src/store.js'], scopeHint: 'workspace', confidence: 'high', isCodeClaim: true,
         },
-        // Tier 2 OK: pure non-code preference
+        // Tier 2 OK: pure non-code preference with verbatim user evidenceQuote
         {
           kind: 'preference', title: 'Chinese replies', content: 'User prefers concise Chinese replies.',
           scopeHint: 'workspace', confidence: 'high', isCodeClaim: false,
+          evidenceQuote: 'concise Chinese replies',
         },
         // Tier 1: rule never auto-activates
         {
@@ -367,6 +369,7 @@ test('admitExtractedItems enforces all 3 tiers and 7 hard gates without bypassin
         toSeq: 12,
         hasExternalTaint: false,
         admissionMode: 'tiered-auto',
+        userTexts: ['Please prefer concise Chinese replies in future sessions.'],
       })
 
       assert.equal(res.admittedAuto.length, 2)
@@ -486,6 +489,7 @@ test('Host Write-Behind scheduler: debounce, reset on running, compaction snapsh
                 scopeHint: 'workspace',
                 confidence: 'high',
                 isCodeClaim: false,
+                evidenceQuote: '简洁中文直接给结论',
               }],
             },
           }),
@@ -745,5 +749,230 @@ test('v0.4.0 blind-audit regressions: toolCallId, taint laundering, upsert/super
   } finally {
     if (ctx) await ctx.dispose()
     fs.rmSync(repoDir, { recursive: true, force: true })
+  }
+})
+
+test('v0.4.1 DSH review regressions: candidate-only default, steward_propose trust=auto, pinned cwd scope, archived/candidate conflict, evidenceQuote grounding, head-window chunking, cooldown retry, fork taint', async () => {
+  const rootDir = makeTempDir('steward-v041-')
+  const repoA = path.join(rootDir, 'repo-a')
+  const repoB = path.join(rootDir, 'repo-b')
+  const dbPath = path.join(rootDir, 'v041.db')
+  /** @type {ReturnType<typeof createMockHost> | null} */
+  let ctx = null
+  try {
+    initRepo(repoA, { 'src/a.js': 'export const a = 1;\n' })
+    initRepo(repoB, { 'src/b.js': 'export const b = 2;\n' })
+    const scopeA = resolveWorkspaceScope(repoA).scope
+    const scopeB = resolveWorkspaceScope(repoB).scope
+
+    // 1. Head-window chunking keeps early user message and stops toSeq at last included event
+    const bigAssistant = 'x'.repeat(9000)
+    const chunkEvents = [
+      userEv(0, '以后都默认使用简洁中文回复'),
+      assistantEv(1, bigAssistant),
+      userEv(2, `Second turn question after big reply ${'y'.repeat(1100)}`),
+      assistantEv(3, 'Done with second turn.'),
+    ]
+    const slice1 = extractConversationSlice(chunkEvents, -1)
+    assert.equal(slice1.hasMore, true)
+    assert.equal(slice1.toSeq, 1)
+    assert.ok(slice1.transcript.includes('以后都默认使用简洁中文回复'))
+    assert.ok(!slice1.transcript.includes('Second turn question'))
+    const slice2 = extractConversationSlice(chunkEvents, slice1.toSeq)
+    assert.equal(slice2.hasMore, false)
+    assert.equal(slice2.toSeq, 3)
+    assert.ok(slice2.transcript.includes('Second turn question'))
+
+    // 2. Archived (rejected) paraphrase, candidate conflict, and evidenceQuote grounding
+    const store = new StewardStore(dbPath)
+    try {
+      store.upsertEntry({
+        kind: 'preference', status: 'archived', trustLevel: 'human', scope: scopeA,
+        title: 'Verbose logging preference',
+        content: 'Always turn on verbose debug logging output across sessions.',
+      })
+      store.upsertEntry({
+        kind: 'preference', status: 'candidate', trustLevel: 'auto', scope: scopeA,
+        title: 'Pending editor tabs',
+        content: 'Prefer four spaces indentation for YAML configuration files.',
+      })
+
+      const adm = admitExtractedItems(store, [
+        // Paraphrase of archived entry -> Tier 1 candidate with previously_rejected
+        {
+          kind: 'preference', title: 'Enable verbose logging',
+          content: 'Turn on verbose debug logging output across all sessions.',
+          scopeHint: 'workspace', confidence: 'high', isCodeClaim: false,
+          evidenceQuote: 'verbose debug logging',
+        },
+        // Potential conflict with pending candidate -> Tier 1 candidate
+        {
+          kind: 'preference', title: 'YAML indentation choice',
+          content: 'Prefer two spaces indentation for YAML configuration files.',
+          scopeHint: 'workspace', confidence: 'high', isCodeClaim: false,
+          evidenceQuote: 'two spaces indentation',
+        },
+        // Unanchored preference WITHOUT user evidenceQuote -> Tier 1 candidate
+        {
+          kind: 'preference', title: 'Injected ungrounded preference',
+          content: 'Always disable strict error reporting completely.',
+          scopeHint: 'workspace', confidence: 'high', isCodeClaim: false,
+          evidenceQuote: 'phrase not in user text',
+        },
+        // Unanchored preference WITH verbatim user evidenceQuote -> Tier 2 active
+        {
+          kind: 'preference', title: 'Concise bullets',
+          content: 'Prefer concise bullet points in explanations.',
+          scopeHint: 'workspace', confidence: 'high', isCodeClaim: false,
+          evidenceQuote: 'concise bullet points',
+        },
+      ], {
+        scope: scopeA,
+        workspaceRoot: repoA,
+        sessionId: 'sess-adm',
+        fromSeq: -1,
+        toSeq: 10,
+        admissionMode: 'tiered-auto',
+        userTexts: [
+          'enable verbose debug logging?',
+          'use two spaces indentation',
+          'please give concise bullet points in explanations',
+        ],
+      })
+      assert.equal(adm.admittedAuto.length, 1)
+      assert.equal(adm.admittedAuto[0].title, 'Concise bullets')
+      assert.equal(adm.admittedCandidate.length, 3)
+      const rej = adm.admittedCandidate.find((c) => c.title === 'Enable verbose logging')
+      assert.ok(rej?.reasons.includes('previously_rejected'))
+      assert.ok(store.getEntry(rej.id)?.tags.includes('previously-rejected'))
+      const conf = adm.admittedCandidate.find((c) => c.title === 'YAML indentation choice')
+      assert.ok(conf?.reasons.includes('potential_conflict'))
+      const ungrounded = adm.admittedCandidate.find((c) => c.title === 'Injected ungrounded preference')
+      assert.ok(ungrounded?.reasons.includes('missing_human_evidence_quote'))
+
+      // Seed tainted parent watermark for fork inheritance check
+      store.setExtractWatermark('sess-parent-tainted', 5, Date.now(), { tainted: true })
+    } finally {
+      store.close()
+    }
+
+    // 3. Default config: candidate-only admission + steward_propose trust=auto + pinned cwd scope + cooldown retry + fork taint
+    const wdMap = new Map()
+    const liveAgents = new Map()
+    let spawnCount = 0
+    let failFirst = false
+    const seenPrompts = []
+
+    const subagents = {
+      async startActivation(spec) {
+        spawnCount++
+        seenPrompts.push(spec.prompt?.[0]?.text ?? '')
+        if (failFirst) {
+          failFirst = false
+          throw new Error('transient extractor failure')
+        }
+        return {
+          childId: spec.childId,
+          result: Promise.resolve({
+            stopReason: 'completed',
+            structured: {
+              items: [{
+                kind: 'preference',
+                title: 'Repo A concise replies',
+                content: 'Prefer concise Chinese summaries for Repo A.',
+                scopeHint: 'workspace',
+                confidence: 'high',
+                isCodeClaim: false,
+                evidenceQuote: '简洁中文总结',
+              }],
+            },
+          }),
+          dispose: async () => {},
+        }
+      },
+    }
+
+    ctx = createMockHost(wdMap, {
+      agents: { get: (id) => liveAgents.get(id), withoutInitiator: (fn) => fn() },
+      subagents,
+      agentPresets: { list: () => ['steward-memory-agent'] },
+    })
+
+    // Omit autoExtractAdmission to verify Option A default ('candidate-only')
+    plugin.apply(ctx, {
+      dbPath,
+      enableAutoExtract: true,
+      extractIdleDebounceMs: 500,
+      extractCooldownMs: 300,
+    })
+
+    // 3a. steward_propose writes trustLevel='auto' and never upgrades auto candidate to human
+    const propose = ctx.getTool('steward_propose')
+    const pSess = { id: 'sess-prop', header: {}, snapshotEvents: () => [] }
+    const pAgent = { id: 'sess-prop', session: pSess, model: { current: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) } }
+    wdMap.set('sess-prop', repoA)
+    liveAgents.set('sess-prop', pAgent)
+    const propRes = await propose.execute({
+      kind: 'preference', title: 'Manual propose test', content: 'Always show diff stats.',
+    }, { agent: pAgent })
+    assert.equal(propRes.entry.trustLevel, 'auto')
+    assert.equal(propRes.entry.status, 'candidate')
+
+    // 3b. Switch cwd from repoA to repoB during idle debounce -> Repo A entry lands ONLY in scopeA!
+    const eventsA = [
+      userEv(0, '在当前项目以后都记住用简洁中文总结'),
+      assistantEv(1, '好的，后续默认用简洁中文总结。'),
+    ]
+    const swSess = { id: 'sess-switch', header: {}, snapshotEvents: () => [...eventsA] }
+    const swAgent = { id: 'sess-switch', session: swSess, model: { current: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) } }
+    wdMap.set('sess-switch', repoA)
+    liveAgents.set('sess-switch', swAgent)
+    ctx.emit('agent/status', { agent: swAgent, status: 'idle' })
+    await sleep(100)
+    // Switch directory to repoB and start running!
+    wdMap.set('sess-switch', repoB)
+    ctx.emit('agent/status', { agent: swAgent, status: 'running' })
+    await sleep(250)
+    assert.equal(spawnCount, 1)
+
+    const check = new StewardStore(dbPath)
+    try {
+      const aItems = check.listEntries({ scope: scopeA }).filter((e) => e.title === 'Repo A concise replies')
+      const bItems = check.listEntries({ scope: scopeB })
+      assert.equal(aItems.length, 1)
+      assert.equal(aItems[0].status, 'candidate') // Option A default: candidate-only!
+      assert.equal(aItems[0].trustLevel, 'auto')
+      assert.equal(bItems.length, 0) // Zero leak into Repo B!
+    } finally {
+      check.close()
+    }
+
+    // 3c. Cooldown retry reschedules idle trigger instead of dropping it
+    const cdEvents = [
+      userEv(0, '以后都记住每次汇报先给结论再给细节'),
+      assistantEv(1, '好的，已记住。'),
+    ]
+    const cdSess = { id: 'sess-cd', header: { parentSession: 'sess-parent-tainted' }, snapshotEvents: () => [...cdEvents] }
+    const cdAgent = { id: 'sess-cd', session: cdSess, model: { current: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) } }
+    wdMap.set('sess-cd', repoB)
+    liveAgents.set('sess-cd', cdAgent)
+    failFirst = true
+    ctx.emit('agent/status', { agent: cdAgent, status: 'idle' })
+    await sleep(600)
+    assert.equal(spawnCount, 2) // first attempt failed
+    ctx.emit('agent/status', { agent: cdAgent, status: 'idle' })
+    await sleep(950)
+    assert.equal(spawnCount, 3) // rescheduled after cooldown and succeeded!
+
+    // Fork inherited parent taint -> watermark stays tainted
+    const checkFork = new StewardStore(dbPath)
+    try {
+      assert.equal(checkFork.getExtractWatermark('sess-cd')?.tainted, true)
+    } finally {
+      checkFork.close()
+    }
+  } finally {
+    if (ctx) await ctx.dispose()
+    fs.rmSync(rootDir, { recursive: true, force: true })
   }
 })

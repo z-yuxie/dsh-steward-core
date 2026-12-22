@@ -1,6 +1,6 @@
 # @local/dsh-steward-core
 
-极简零依赖的 DeepSeek Harness（`0.3.0-rc.4`）跨会话记忆、后台异步抽取（Write-Behind）、只读记忆验真/整理子代理与独立跨家族剥离 CoT 审查插件（`v0.4.0`）。
+极简零依赖的 DeepSeek Harness（`0.3.0-rc.4`）跨会话记忆、后台异步抽取（Write-Behind）、只读记忆验真/整理子代理与独立跨家族剥离 CoT 审查插件（`v0.4.1`）。
 
 - **零外部运行时依赖**：纯现代 ESM `.js` + `// @ts-check` JSDoc，直接使用 Node `v24.22.x` 原生 `node:sqlite`。
 - **单库双态、克制边界**：宿主插件只做零 LLM 的**无状态单回合召回**、只读 `global` 共享骨架与严格隔离的工作区提案；所有生命周期收敛、评估审批与通用技能导入均在离线 CLI 完成。
@@ -29,24 +29,27 @@ dsh plugin --profile desktop add /path/to/dsh-steward-core
 - **SQLite 数据库**：无需删库；缺 `entries_fts` 的旧库首次打开时会自动回填既有行。
 - **CLI**：改用 Node 24 原生 `node:util` `parseArgs`；支持 `curate-packet`/`apply-plan` 使用 `--scope global --allow-global`。
 
-## v0.4.0 架构：1 确定性内核 + 3 只读记忆子代理角色 + 1 独立盲审
+## v0.4.1 架构：1 确定性内核 + 3 只读记忆子代理角色 + 1 独立盲审
 
-插件采用**两层正交作用域** + **旁路异步 Write-Behind 抽取** + **来源可信度分级准入（Provenance-Tiered Admission Control）**：
+插件采用**两层正交作用域** + **旁路异步 Write-Behind 抽取** + **保守默认的三级准入治理**：
 
 - **`global`（只读共享层）**：存放由人类通过离线 CLI 维护的通用技能与时间线骨架，默认对所有工作区**只读可见，严禁任何前台 Agent 或后台抽取直接写入/修改**；
-- **`ws:<basename>-<hash8>`（工作区私有层）**：基于 `workingDirectory` 向上查找 `.git` 根并规范化计算（与 CLI `scope --cwd` 共用同一函数），项目 A 与项目 B 严格读写隔离；无 `cwd` 时退化为 `session:<id>`。
-- **Write-Behind 后台抽取（`memory-extractor`）**：主工作 Agent 零提示词负担、零上下文污染。宿主监听 `agent/status`（`running → idle` 防抖）、`session/event`（`compaction/start` 同步快照兜底与 `turn/end` 累积上限触发）和 `agent/disposed`（仅取消清理），先走 0-LLM 确定性预过滤，再唤醒只读子代理抽取（Default-Empty 原则）。
-- **三级准入治理（3-Tier Provenance Admission）**：
-  - **Tier 3（丢弃）**：空内容、凭据泄漏、`<steward-memory>` 标签伪造、`confidence: 'low'`、精确/高相似重复。
-  - **Tier 2（低权重自动生效 `status: 'active', trustLevel: 'auto'`）**：仅限同时满足全部 7 道硬门控的条目——`tiered-auto` 模式、`ws:` 工作区、`!hasExternalTaint`（无网络/网页/MCP/未知工具污染）、`scopeHint: 'workspace'`、`kind` ∈ `fact | pitfall | preference`、`confidence: 'high'`、代码类主张必须带已落盘校验 `fresh` 的 `citedFiles`、且与存量 `active` 无潜在冲突。召回权重 ×`0.65`、标注 `[auto]`、正常衰减。
-  - **Tier 1（人工候选 `status: 'candidate'`）**：其余所有情况（含 `rule`/`skill`、`global` 提示、外部污染、缺失/未过检代码锚点、潜在冲突），一律留在工作区 `candidate` 队列。
+- **`ws:<basename>-<hash8>`（工作区私有层）**：基于 `workingDirectory` 向上查找 `.git` 根并规范化计算（与 CLI `scope --cwd` 共用同一函数），项目 A 与项目 B 严格读写隔离；无 `cwd` 时退化为 `session:<id>`。调度时同步锁定 `{ scope, workspaceRoot, snapshot }`，防止防抖期间切换目录导致跨项目串写。
+- **Write-Behind 后台抽取（`memory-extractor`）**：主工作 Agent 零提示词负担、零上下文污染。超长对话按头部顺序完整分片（不吞前段消息），每片只将 watermark 推进至实际处理到的最后一个 `seq`；冷却期触发会自动延后重试。
+- **严格 `trustLevel` 语义**：`'human'` 仅由人类离线 CLI（`approve` / `import-skills` / `apply-plan --promote-trust`）产生；`steward_propose` 与后台抽取写入一律标记为 `'auto'`。
+- **三级准入治理（默认 `'candidate-only'`）**：
+  - **默认 `'candidate-only'`**：所有自动抽取条目均先落入当前工作区 `candidate` 队列，人工审核后生效。
+  - **显式开启 `'tiered-auto'` 时**：
+    - **Tier 3（丢弃）**：空内容、凭据泄漏、边界标签伪造、`confidence: 'low'`、精确/高相似重复。
+    - **Tier 2（低权重自动生效 `status: 'active', trustLevel: 'auto'`）**：必须同时满足全部 8 道硬门控——`ws:` 合法工作区、无外部/父会话污点、`scopeHint: 'workspace'`、`kind ∈ fact | pitfall | preference`、`confidence: 'high'`、代码类主张带已校验 `fresh` 的 `citedFiles`、**非代码偏好/坑点必须附带来自人类 `user/message` 原文的 `evidenceQuote`**、与存量 `active`/`candidate`/`disputed`/`archived` 及 `global` `active` 无冲突或拒绝记录。召回权重 ×`0.65`、标注 `[auto]`、正常衰减。
+    - **Tier 1（人工候选 `status: 'candidate'`）**：其余所有情况（含命中已 `archived` 拒绝记录并打 `previously-rejected` 标签），一律留在工作区 `candidate` 队列。
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enablePreStepRecall` | `true` | 无状态单回合召回：仅在人类新消息（`source.kind === 'user'`）命中时当轮附带 `<steward-memory trust="reference-only">` 参考消息，无缓存、绝不黏滞到下一轮 |
 | `allowGlobalRead` | `true` | 工作区会话默认只读叠加 `global` 技能与骨架（`steward_propose` 与后台抽取均严格禁止写入 `global`）；设为 `false` 则完全屏蔽 `global` |
 | `enableAutoExtract` | `true` | 启用旁路 Write-Behind 后台 `memory-extractor`；自动跳过 `origin: 'subagent'` 与内部预设会话 |
-| `autoExtractAdmission` | `'tiered-auto'` | 自动抽取准入策略：`'tiered-auto'`（7 道硬门控通过则低权重自动生效，其余落 `candidate`）或 `'candidate-only'`（全部强制落 `candidate`） |
+| `autoExtractAdmission` | `'candidate-only'` | 自动抽取准入策略：默认 `'candidate-only'`（全部落 `candidate` 等人工审核）；确认质量后可显式改为 `'tiered-auto'`（8 道硬门控通过则低权重自动生效） |
 | `extractIdleDebounceMs` | `45000` | `running → idle` 后等待防抖毫秒数（`500..300000`），期间用户追问自动取消重置 |
 | `extractCooldownMs` | `30000` | 抽取失败/超时后的会话冷却毫秒数（`0..300000`），期间不推进游标 |
 | `extractBatchTurns` | `6` | 单次累积人类轮次上限（`1..20`），超过则立即后台切片抽取 |

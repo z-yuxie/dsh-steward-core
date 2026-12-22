@@ -69,7 +69,7 @@ function normalizeConfig(raw) {
     verifyTimeoutMs: clamp(cfg.verifyTimeoutMs, 1000, 60_000, 15_000),
     curateAutoApply: cfg.curateAutoApply === true,
     enableAutoExtract: cfg.enableAutoExtract !== false,
-    autoExtractAdmission: cfg.autoExtractAdmission === 'candidate-only' ? 'candidate-only' : 'tiered-auto',
+    autoExtractAdmission: cfg.autoExtractAdmission === 'tiered-auto' ? 'tiered-auto' : 'candidate-only',
     extractIdleDebounceMs: clamp(cfg.extractIdleDebounceMs, 500, 300_000, 45_000),
     extractCooldownMs: clamp(cfg.extractCooldownMs, 0, 300_000, 30_000),
     extractBatchTurns: clamp(cfg.extractBatchTurns, 1, 20, 6),
@@ -441,15 +441,26 @@ export function apply(ctx, rawConfig = {}) {
     // Out-of-band Write-Behind background memory extractor (zero foreground prompt burden).
     let disposed = false
     const normSessionId = (session) => (typeof session?.id === 'string' ? session.id.trim() : '')
-    /** @type {Map<string, { timer: ReturnType<typeof setTimeout> | null, isReflushTimer: boolean, running: boolean, pendingReflush: boolean, pendingSnapshot: readonly any[] | null, abortController: AbortController | null, lastFailureAt: number }>} */
+    /** @typedef {{ scope: string, workspaceRoot: string | null, snapshot: readonly any[], trigger: string }} PinnedExtractJob */
+    /** @type {Map<string, { timer: ReturnType<typeof setTimeout> | null, isReflushTimer: boolean, scheduledJob: PinnedExtractJob | null, running: boolean, pendingQueue: PinnedExtractJob[], abortController: AbortController | null, lastFailureAt: number }>} */
     const extractStates = new Map()
     const getExtractState = (sessionId) => {
       let s = extractStates.get(sessionId)
       if (!s) {
-        s = { timer: null, isReflushTimer: false, running: false, pendingReflush: false, pendingSnapshot: null, abortController: null, lastFailureAt: 0 }
+        s = { timer: null, isReflushTimer: false, scheduledJob: null, running: false, pendingQueue: [], abortController: null, lastFailureAt: 0 }
         extractStates.set(sessionId, s)
       }
       return s
+    }
+    const enqueuePendingJob = (state, job) => {
+      if (!job) return
+      const last = state.pendingQueue[state.pendingQueue.length - 1]
+      if (last && last.scope === job.scope) {
+        state.pendingQueue[state.pendingQueue.length - 1] = job
+        return
+      }
+      if (state.pendingQueue.length >= 2) state.pendingQueue.shift()
+      state.pendingQueue.push(job)
     }
     const clearSessionExtractState = (sessionId, remove = false) => {
       const s = extractStates.get(sessionId)
@@ -458,8 +469,11 @@ export function apply(ctx, rawConfig = {}) {
         clearTimeout(s.timer)
         s.timer = null
         s.isReflushTimer = false
+        s.scheduledJob = null
       }
       if (remove) {
+        s.pendingQueue.length = 0
+        s.scheduledJob = null
         if (s.abortController) {
           try { s.abortController.abort(new Error('session disposed')) } catch { /* noop */ }
         }
@@ -487,6 +501,16 @@ export function apply(ctx, rawConfig = {}) {
       const inherited = Number(session?.inheritedEventCount ?? 0)
       return Number.isSafeInteger(inherited) && inherited > 0 ? inherited - 1 : -1
     }
+    const getPriorTaint = (session, watermark) => {
+      if (watermark?.tainted) return true
+      if (!watermark && session?.header?.parentSession) {
+        try {
+          const parentWm = store.getExtractWatermark(String(session.header.parentSession))
+          if (parentWm?.tainted) return true
+        } catch { /* ignore */ }
+      }
+      return false
+    }
     const isEligibleExtractAgent = (agent) => {
       if (disposed || !config.enableAutoExtract || !agent?.session) return null
       if (typeof agent.session.snapshotEvents !== 'function') return null
@@ -499,41 +523,56 @@ export function apply(ctx, rawConfig = {}) {
       if (!scope || scope === 'global') return null
       return { sessionId, scope, workspaceRoot }
     }
-    /** @param {any} agent @param {readonly any[] | null} explicitSnapshot @param {string} trigger */
-    const runBackgroundExtract = async (agent, explicitSnapshot, trigger) => {
+    /** @param {any} agent @param {any} session @param {string} trigger @returns {PinnedExtractJob | null} */
+    const capturePinnedJob = (agent, session, trigger) => {
       const eligible = isEligibleExtractAgent(agent)
-      if (!eligible) return
-      const { sessionId, scope, workspaceRoot } = eligible
+      if (!eligible) return null
+      try {
+        const snapshot = session.snapshotEvents()
+        return { scope: eligible.scope, workspaceRoot: eligible.workspaceRoot, snapshot, trigger }
+      } catch (err) {
+        ctx.logger?.warn?.('[steward-core] auto-extract snapshot failed:', err)
+        return null
+      }
+    }
+    /** @param {any} agent @param {PinnedExtractJob | null} pinnedJob @param {string} trigger */
+    const runBackgroundExtract = async (agent, pinnedJob, trigger) => {
+      if (disposed || !config.enableAutoExtract || !agent?.session) return
+      if (agent.session?.header?.origin === 'subagent') return
+      const sessionId = normSessionId(agent.session)
+      if (!sessionId) return
+      const agentsSvc = ctx.get?.('agents') ?? ctx.agents
+      if (agentsSvc && typeof agentsSvc.get === 'function' && agentsSvc.get(agent.id) !== agent) return
+
+      const job = pinnedJob ?? capturePinnedJob(agent, agent.session, trigger)
+      if (!job || !job.scope || job.scope === 'global') return
+      const { scope, workspaceRoot, snapshot } = job
       const state = getExtractState(sessionId)
+
       if (state.running) {
-        state.pendingReflush = true
-        if (explicitSnapshot) state.pendingSnapshot = explicitSnapshot
-        else state.pendingSnapshot = null
+        enqueuePendingJob(state, job)
         return
       }
       if (state.lastFailureAt > 0 && config.extractCooldownMs > 0) {
         const elapsed = Date.now() - state.lastFailureAt
         if (elapsed < config.extractCooldownMs) {
-          // Reschedule pending snapshot after cooldown rather than dropping it
-          if (explicitSnapshot && !state.timer) {
+          // Reschedule pending job after cooldown for ALL triggers (never silently drop)
+          enqueuePendingJob(state, job)
+          if (!state.timer) {
             state.isReflushTimer = true
+            state.scheduledJob = job
             state.timer = scheduleDetached(() => {
               state.timer = null
               state.isReflushTimer = false
-              if (!disposed) void runBackgroundExtract(agent, explicitSnapshot, 'cooldown-retry')
+              state.scheduledJob = null
+              const next = state.pendingQueue.shift() ?? job
+              if (!disposed) void runBackgroundExtract(agent, next, 'cooldown-retry')
             }, config.extractCooldownMs - elapsed)
           }
           return
         }
       }
 
-      let events
-      try {
-        events = explicitSnapshot ?? agent.session.snapshotEvents()
-      } catch (err) {
-        ctx.logger?.warn?.('[steward-core] auto-extract snapshot failed:', err)
-        return
-      }
       let watermark
       try {
         watermark = store.getExtractWatermark(sessionId)
@@ -541,15 +580,30 @@ export function apply(ctx, rawConfig = {}) {
         return
       }
       const afterSeq = getAfterSeq(agent.session, watermark)
-      const slice = extractConversationSlice(events, afterSeq, { priorTaint: Boolean(watermark?.tainted) })
+      const priorTaint = getPriorTaint(agent.session, watermark)
+      const slice = extractConversationSlice(snapshot, afterSeq, { priorTaint })
       if (slice.toSeq <= slice.fromSeq) return
 
       const gate = shouldExtractSlice(slice)
       if (!gate.extract) {
         // Advance watermark on low-signal complete turns (never on incomplete_turn or mid-turn compaction prelude)
-        const skipAdvance = gate.reason === 'incomplete_turn' || trigger === 'compaction'
+        const skipAdvance = gate.reason === 'incomplete_turn' || job.trigger === 'compaction'
         if (!disposed && !skipAdvance) {
           try { store.setExtractWatermark(sessionId, slice.toSeq, Date.now(), { tainted: slice.hasExternalTaint }) } catch { /* store closing */ }
+          if (slice.hasMore) enqueuePendingJob(state, { ...job, trigger: 'chunk-continue' })
+        }
+        if (!disposed && state.pendingQueue.length > 0 && !state.timer) {
+          const next = state.pendingQueue.shift()
+          if (next) {
+            state.isReflushTimer = true
+            state.scheduledJob = next
+            state.timer = scheduleDetached(() => {
+              state.timer = null
+              state.isReflushTimer = false
+              state.scheduledJob = null
+              if (!disposed) void runBackgroundExtract(agent, next, next.trigger)
+            }, 0)
+          }
         }
         return
       }
@@ -574,8 +628,10 @@ export function apply(ctx, rawConfig = {}) {
           }
           return
         }
-        // Re-verify liveness after async preset lookup
-        if (disposed || ac.signal.aborted || !isEligibleExtractAgent(agent)) return
+        // Re-verify agent liveness after async preset lookup (keep pinned job.scope intact!)
+        if (disposed || ac.signal.aborted) return
+        const liveCheck = ctx.get?.('agents') ?? ctx.agents
+        if (liveCheck && typeof liveCheck.get === 'function' && liveCheck.get(agent.id) !== agent) return
 
         const existingEntries = store.listEntries({ scope, limit: 20 })
         const runner = createMemorySubagentRunner(subagents, agent, {
@@ -598,9 +654,13 @@ export function apply(ctx, rawConfig = {}) {
             toSeq: slice.toSeq,
             hasExternalTaint: slice.hasExternalTaint,
             admissionMode: config.autoExtractAdmission,
+            userTexts: slice.userTexts,
           })
           store.setExtractWatermark(sessionId, slice.toSeq, Date.now(), { tainted: slice.hasExternalTaint })
           state.lastFailureAt = 0
+          if (slice.hasMore) {
+            enqueuePendingJob(state, { ...job, trigger: 'chunk-continue' })
+          }
         } else {
           state.lastFailureAt = Date.now()
           ctx.logger?.warn?.(`[steward-core] auto-extract (${trigger}) failed: ${res.error || res.status}`)
@@ -613,36 +673,52 @@ export function apply(ctx, rawConfig = {}) {
       } finally {
         state.running = false
         if (state.abortController === ac) state.abortController = null
-        if (!disposed && state.pendingReflush) {
-          const nextSnap = state.pendingSnapshot
-          state.pendingReflush = false
-          state.pendingSnapshot = null
-          if (state.timer) clearTimeout(state.timer)
-          state.isReflushTimer = Boolean(nextSnap)
-          const cooldownLeft = state.lastFailureAt > 0 && config.extractCooldownMs > 0
-            ? Math.max(0, config.extractCooldownMs - (Date.now() - state.lastFailureAt))
-            : 0
-          const delay = Math.max(cooldownLeft, nextSnap ? 0 : config.extractIdleDebounceMs)
-          state.timer = scheduleDetached(() => {
-            state.timer = null
-            state.isReflushTimer = false
-            if (!disposed) void runBackgroundExtract(agent, nextSnap, 'reflush')
-          }, delay)
+        if (!disposed && state.pendingQueue.length > 0 && !state.timer) {
+          const next = state.pendingQueue.shift()
+          if (next) {
+            state.isReflushTimer = true
+            state.scheduledJob = next
+            const cooldownLeft = state.lastFailureAt > 0 && config.extractCooldownMs > 0
+              ? Math.max(0, config.extractCooldownMs - (Date.now() - state.lastFailureAt))
+              : 0
+            state.timer = scheduleDetached(() => {
+              state.timer = null
+              state.isReflushTimer = false
+              state.scheduledJob = null
+              if (!disposed) void runBackgroundExtract(agent, next, next.trigger)
+            }, cooldownLeft)
+          }
         }
       }
     }
 
     const scheduleIdleOrBatch = (agent, trigger) => {
-      const eligible = isEligibleExtractAgent(agent)
-      if (!eligible) return
-      const { sessionId } = eligible
+      const pinned = capturePinnedJob(agent, agent?.session, trigger)
+      if (!pinned) return
+      const sessionId = normSessionId(agent.session)
+      if (!sessionId) return
       const state = getExtractState(sessionId)
-      if (state.timer && !state.isReflushTimer) { clearTimeout(state.timer); state.timer = null }
-      if (state.isReflushTimer) return
+
+      // If cwd/scope switched while a previous scope's job was waiting, flush the old job immediately!
+      if (state.scheduledJob && state.scheduledJob.scope !== pinned.scope) {
+        const oldJob = state.scheduledJob
+        if (state.timer) { clearTimeout(state.timer); state.timer = null }
+        state.isReflushTimer = false
+        state.scheduledJob = null
+        runDetached(() => { void runBackgroundExtract(agent, oldJob, 'scope-switch-flush') })
+      } else if (state.timer && !state.isReflushTimer) {
+        clearTimeout(state.timer)
+        state.timer = null
+        state.scheduledJob = null
+      }
+      if (state.isReflushTimer) {
+        enqueuePendingJob(state, pinned)
+        return
+      }
       let delayMs = config.extractIdleDebounceMs
       try {
         const wm = store.getExtractWatermark(sessionId)
-        const slice = extractConversationSlice(agent.session.snapshotEvents(), getAfterSeq(agent.session, wm), { priorTaint: Boolean(wm?.tainted) })
+        const slice = extractConversationSlice(pinned.snapshot, getAfterSeq(agent.session, wm), { priorTaint: getPriorTaint(agent.session, wm) })
         if (slice.toSeq <= slice.fromSeq) return
         if (slice.userTurnCount >= config.extractBatchTurns || slice.totalChars >= config.extractBatchChars) {
           delayMs = 0
@@ -651,9 +727,12 @@ export function apply(ctx, rawConfig = {}) {
         return
       }
       state.isReflushTimer = false
+      state.scheduledJob = pinned
       state.timer = scheduleDetached(() => {
+        const jobToRun = state.scheduledJob ?? pinned
         state.timer = null
-        if (!disposed) void runBackgroundExtract(agent, null, trigger)
+        state.scheduledJob = null
+        if (!disposed) void runBackgroundExtract(agent, jobToRun, trigger)
       }, delayMs)
     }
 
@@ -663,6 +742,17 @@ export function apply(ctx, rawConfig = {}) {
       const sid = normSessionId(agent?.session)
       if (!sid) return
       if (status === 'running') {
+        const state = extractStates.get(sid)
+        if (state?.scheduledJob && !state.isReflushTimer) {
+          const cur = resolveAgentContext(ctx, agent, internalSubagentSessions, internalPresets)
+          if (cur.scope && cur.scope !== 'global' && cur.scope !== state.scheduledJob.scope) {
+            const oldJob = state.scheduledJob
+            if (state.timer) { clearTimeout(state.timer); state.timer = null }
+            state.scheduledJob = null
+            runDetached(() => { void runBackgroundExtract(agent, oldJob, 'scope-switch-flush') })
+            return
+          }
+        }
         clearSessionExtractState(sid, false)
         return
       }
@@ -677,21 +767,23 @@ export function apply(ctx, rawConfig = {}) {
       const agent = agentsSvc?.get?.(sid)
       if (!agent || !isEligibleExtractAgent(agent)) return
       if (event.type === 'compaction/start') {
-        let snap = null
-        try { snap = session.snapshotEvents() } catch { return }
+        const pinned = capturePinnedJob(agent, session, 'compaction')
+        if (!pinned) return
         clearSessionExtractState(sid, false)
-        runDetached(() => { void runBackgroundExtract(agent, snap, 'compaction') })
+        runDetached(() => { void runBackgroundExtract(agent, pinned, 'compaction') })
         return
       }
       if (event.type === 'turn/end') {
         const reasonKind = event.data?.reason?.kind
         if (reasonKind !== 'completed' && reasonKind !== 'max-tokens') return
+        const pinned = capturePinnedJob(agent, session, 'batch')
+        if (!pinned) return
         try {
           const wm = store.getExtractWatermark(sid)
-          const slice = extractConversationSlice(session.snapshotEvents(), getAfterSeq(session, wm), { priorTaint: Boolean(wm?.tainted) })
+          const slice = extractConversationSlice(pinned.snapshot, getAfterSeq(session, wm), { priorTaint: getPriorTaint(session, wm) })
           if (slice.userTurnCount >= config.extractBatchTurns || slice.totalChars >= config.extractBatchChars) {
             clearSessionExtractState(sid, false)
-            runDetached(() => { void runBackgroundExtract(agent, null, 'batch') })
+            runDetached(() => { void runBackgroundExtract(agent, pinned, 'batch') })
           }
         } catch { /* ignore */ }
       }
@@ -856,6 +948,7 @@ export function apply(ctx, rawConfig = {}) {
           const res = store.upsertEntry(/** @type {any} */ ({
             kind: args.kind,
             status: 'candidate',
+            trustLevel: 'auto',
             preserveExistingStatus: true,
             scope: callerScope,
             title,

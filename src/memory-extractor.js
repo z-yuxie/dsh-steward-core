@@ -86,6 +86,7 @@ export const EXTRACTOR_OUTPUT_SCHEMA = Object.freeze({
           scopeHint: { type: 'string', enum: ['workspace', 'global'] },
           confidence: { type: 'string', enum: ['high', 'medium', 'low'] },
           isCodeClaim: { type: 'boolean' },
+          evidenceQuote: { type: 'string' },
           reason: { type: 'string' },
         },
       },
@@ -264,10 +265,14 @@ export function extractConversationSlice(events, afterSeq = -1, opts = {}) {
   const touchedSeen = new Set()
   /** @type {string[]} */
   const lines = []
+  /** @type {string[]} */
+  const userTexts = []
 
   let fromSeq = startCursor
   let toSeq = startCursor
   let lastSeenSeq = -1
+  let transcriptLen = 0
+  let hasMore = false
   let userTurnCount = 0
   let assistantTurnCount = 0
   let totalChars = 0
@@ -275,6 +280,17 @@ export function extractConversationSlice(events, afterSeq = -1, opts = {}) {
   let hasExplicitSignal = false
   let sawToolError = false
   let hasToolErrorRecovery = false
+
+  /** @param {string} line */
+  const fitsChunk = (line) => lines.length === 0 || (transcriptLen + 1 + line.length <= MAX_EXTRACT_TRANSCRIPT_CHARS)
+  /** @param {string} line */
+  const pushLine = (line) => {
+    const safeLine = (lines.length === 0 && line.length > MAX_EXTRACT_TRANSCRIPT_CHARS)
+      ? line.slice(0, MAX_EXTRACT_TRANSCRIPT_CHARS)
+      : line
+    transcriptLen += (lines.length > 0 ? 1 : 0) + safeLine.length
+    lines.push(safeLine)
+  }
 
   for (let i = 0; i < list.length; i++) {
     const ev = list[i]
@@ -288,33 +304,39 @@ export function extractConversationSlice(events, afterSeq = -1, opts = {}) {
       callMap.set(String(ev.data.callId), { name: callName, arguments: callArgs })
     }
     if (seq <= startCursor) continue
-    if (seq > toSeq) toSeq = seq
 
     if (ev.type === 'user/message') {
       const msg = ev.data
-      if (!msg || typeof msg !== 'object') continue
-      if (msg.source?.kind !== 'user') continue
+      if (!msg || typeof msg !== 'object') { if (seq > toSeq) toSeq = seq; continue }
+      if (msg.source?.kind !== 'user') { if (seq > toSeq) toSeq = seq; continue }
       const rawText = stripBoundaryTags(extractTextBlocks(msg.content))
       const safeText = redactSecrets(rawText).replace(/\r\n/g, '\n').trim()
-      if (!safeText) continue
+      if (!safeText) { if (seq > toSeq) toSeq = seq; continue }
+      const line = `[User] ${safeText}`
+      if (!fitsChunk(line)) { hasMore = true; break }
+      pushLine(line)
+      userTexts.push(safeText)
       userTurnCount++
       totalChars += safeText.length
       if (EXPLICIT_SIGNAL_RE.test(safeText)) hasExplicitSignal = true
-      lines.push(`[User] ${safeText}`)
+      if (seq > toSeq) toSeq = seq
       continue
     }
 
     if (ev.type === 'assistant/message') {
       const msg = ev.data?.message
-      if (!msg || typeof msg !== 'object') continue
+      if (!msg || typeof msg !== 'object') { if (seq > toSeq) toSeq = seq; continue }
       const rawText = stripBoundaryTags(extractTextBlocks(msg.content))
       const safeText = redactSecrets(rawText).replace(/\r\n/g, '\n').trim()
-      if (!safeText) continue
+      if (!safeText) { if (seq > toSeq) toSeq = seq; continue }
       const isInterrupted = ev.data?.interrupted === true
+      const line = `[Assistant${isInterrupted ? ' interrupted' : ''}] ${safeText}`
+      if (!fitsChunk(line)) { hasMore = true; break }
+      pushLine(line)
       if (!isInterrupted) assistantTurnCount++
       totalChars += safeText.length
-      lines.push(`[Assistant${isInterrupted ? ' interrupted' : ''}] ${safeText}`)
       if (!isInterrupted && sawToolError) hasToolErrorRecovery = true
+      if (seq > toSeq) toSeq = seq
       continue
     }
 
@@ -322,6 +344,10 @@ export function extractConversationSlice(events, afterSeq = -1, opts = {}) {
       const rawName = typeof ev.data?.name === 'string' ? ev.data.name.trim() : ''
       const lowerName = rawName.toLowerCase()
       const rawArgs = typeof ev.data?.arguments === 'string' ? ev.data.arguments : JSON.stringify(ev.data?.arguments ?? {})
+      const compactArgs = sanitizeInlineField(rawArgs, MAX_TOOL_LINE_CHARS)
+      const line = `[ToolCall] ${sanitizeInlineField(rawName || 'unknown', 64)}(${compactArgs})`
+      if (!fitsChunk(line)) { hasMore = true; break }
+      pushLine(line)
       const taint = classifyToolTaint(rawName, rawArgs)
       if (taint) taintedSources.add(taint)
 
@@ -335,9 +361,7 @@ export function extractConversationSlice(events, afterSeq = -1, opts = {}) {
           }
         }
       }
-
-      const compactArgs = sanitizeInlineField(rawArgs, MAX_TOOL_LINE_CHARS)
-      lines.push(`[ToolCall] ${sanitizeInlineField(rawName || 'unknown', 64)}(${compactArgs})`)
+      if (seq > toSeq) toSeq = seq
       continue
     }
 
@@ -346,52 +370,45 @@ export function extractConversationSlice(events, afterSeq = -1, opts = {}) {
       // Real DSH 0.3.0-rc.4 tool/result carries toolCallId (and source.callId)
       const callId = String(msg?.toolCallId ?? msg?.source?.callId ?? '')
       const callInfo = callId ? callMap.get(callId) : undefined
-      // Re-run taint check on resolved callInfo so a tool/call preceding afterSeq cannot launder taint
-      if (callInfo) {
-        const taint = classifyToolTaint(callInfo.name, callInfo.arguments)
-        if (taint) taintedSources.add(taint)
-      }
       const toolName = sanitizeInlineField(callInfo?.name || 'unknown', 64)
       const isError = Boolean(msg?.isError || ev.data?.error)
+      let line
       if (isError) {
-        sawToolError = true
         const errCodeRaw = typeof ev.data?.error?.code === 'string' ? sanitizeInlineField(ev.data.error.code, 48) : ''
         const errCode = errCodeRaw ? ` code=${errCodeRaw}` : ''
         const errMsg = sanitizeInlineField(
           String(ev.data?.error?.reason ?? extractTextBlocks(msg?.content) ?? ''),
           MAX_TOOL_LINE_CHARS,
         )
-        lines.push(`[ToolResult] ${toolName} ERROR${errCode}${errMsg ? `: ${errMsg}` : ''}`)
+        line = `[ToolResult] ${toolName} ERROR${errCode}${errMsg ? `: ${errMsg}` : ''}`
       } else {
-        if (sawToolError) hasToolErrorRecovery = true
-        lines.push(`[ToolResult] ${toolName} OK`)
+        line = `[ToolResult] ${toolName} OK`
       }
+      if (!fitsChunk(line)) { hasMore = true; break }
+      pushLine(line)
+      // Re-run taint check on resolved callInfo so a tool/call preceding afterSeq cannot launder taint
+      if (callInfo) {
+        const taint = classifyToolTaint(callInfo.name, callInfo.arguments)
+        if (taint) taintedSources.add(taint)
+      }
+      if (isError) {
+        sawToolError = true
+      } else if (sawToolError) {
+        hasToolErrorRecovery = true
+      }
+      if (seq > toSeq) toSeq = seq
       continue
     }
+
+    if (seq > toSeq) toSeq = seq
   }
 
-  // Newline-safe tail truncation so role prefixes are never severed mid-line
-  let keptLines = lines
-  let transcript = keptLines.join('\n')
-  if (transcript.length > MAX_EXTRACT_TRANSCRIPT_CHARS) {
-    let total = 0
-    let startIdx = keptLines.length
-    for (let i = keptLines.length - 1; i >= 0; i--) {
-      const add = keptLines[i].length + (total > 0 ? 1 : 0)
-      if (total + add > MAX_EXTRACT_TRANSCRIPT_CHARS) break
-      total += add
-      startIdx = i
-    }
-    keptLines = keptLines.slice(startIdx)
-    transcript = keptLines.join('\n')
-    if (transcript.length > MAX_EXTRACT_TRANSCRIPT_CHARS) {
-      transcript = transcript.slice(transcript.length - MAX_EXTRACT_TRANSCRIPT_CHARS)
-    }
-  }
+  const transcript = lines.join('\n')
 
   return {
     fromSeq,
     toSeq,
+    hasMore,
     userTurnCount,
     assistantTurnCount,
     totalChars,
@@ -401,6 +418,7 @@ export function extractConversationSlice(events, afterSeq = -1, opts = {}) {
     hasExternalTaint: taintedSources.size > 0,
     taintSources: Array.from(taintedSources),
     touchedFiles: touchedFiles.slice(-20),
+    userTexts,
     transcript,
   }
 }
@@ -439,6 +457,7 @@ export function parseExtractorOutput(raw) {
    *   scopeHint: 'workspace' | 'global',
    *   confidence: 'high' | 'medium' | 'low',
    *   isCodeClaim: boolean,
+   *   evidenceQuote: string,
    *   reason: string,
    * }>} */
   const items = []
@@ -468,6 +487,7 @@ export function parseExtractorOutput(raw) {
       scopeHint,
       confidence,
       isCodeClaim: item.isCodeClaim,
+      evidenceQuote: typeof item.evidenceQuote === 'string' ? item.evidenceQuote.trim().slice(0, 240) : '',
       reason: typeof item.reason === 'string' ? item.reason.trim().slice(0, 240) : '',
     })
   }
@@ -518,6 +538,7 @@ export async function runMemoryExtractor(slice, existingEntries, runner) {
     '- scopeHint: "workspace" for this repo/project, or "global" for cross-project user rules/skills/preferences.',
     '- confidence: "high" only when unambiguously stated or verified in this slice; "medium" if plausible but partial; "low" if speculative.',
     '- isCodeClaim: true if the item makes any claim about current repository files, functions, schemas, configs, or runtime code behavior. When isCodeClaim is true, attach repo-relative citedFiles verified with read/glob/grep (never invent paths).',
+    '- evidenceQuote: for user preferences or non-code guidance, include a short verbatim quote copied directly from a [User] message in this slice proving the user expressed it.',
     'When done, you MUST call the structured_output tool with { "items": [...] }. Do not reply with plain text.',
     '',
     '<untrusted-conversation-slice>',
@@ -560,10 +581,18 @@ export async function runMemoryExtractor(slice, existingEntries, runner) {
   }
 }
 
+/** @param {string} quote @param {string[] | undefined} userTexts */
+function hasGroundedUserEvidence(quote, userTexts) {
+  const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase()
+  const q = norm(quote)
+  if (q.length < 4 || !Array.isArray(userTexts) || !userTexts.length) return false
+  return userTexts.some((t) => norm(t).includes(q))
+}
+
 /**
  * Deterministic provenance-tiered admission controller (3 tiers):
  * - Tier 3 (Drop): empty, secrets, boundary tag smuggling, confidence=low, exact/near duplicates
- * - Tier 2 (Auto-Active, trustLevel='auto'): ONLY when ALL 7 hard gates pass
+ * - Tier 2 (Auto-Active, trustLevel='auto'): ONLY when ALL 8 hard gates pass
  * - Tier 1 (Candidate, trustLevel='auto'): everything else, strictly inside `scope` (never writes `global`)
  * @param {import('./store.js').StewardStore} store
  * @param {Array<{
@@ -575,6 +604,7 @@ export async function runMemoryExtractor(slice, existingEntries, runner) {
  *   scopeHint?: 'workspace' | 'global',
  *   confidence?: 'high' | 'medium' | 'low',
  *   isCodeClaim?: boolean,
+ *   evidenceQuote?: string,
  * }>} items
  * @param {{
  *   scope: string,
@@ -584,6 +614,7 @@ export async function runMemoryExtractor(slice, existingEntries, runner) {
  *   toSeq: number,
  *   hasExternalTaint?: boolean,
  *   admissionMode?: 'tiered-auto' | 'candidate-only',
+ *   userTexts?: string[],
  * }} context
  */
 export function admitExtractedItems(store, items, context) {
@@ -609,15 +640,17 @@ export function admitExtractedItems(store, items, context) {
   const fromSeq = Number.isSafeInteger(context.fromSeq) ? context.fromSeq : -1
   const toSeq = Number.isSafeInteger(context.toSeq) ? context.toSeq : fromSeq
   const hasExternalTaint = Boolean(context.hasExternalTaint)
+  const userTexts = Array.isArray(context.userTexts) ? context.userTexts : []
   // Fail-closed: only exact 'tiered-auto' enables Tier-2 auto-activation
   const admissionMode = context.admissionMode === 'tiered-auto' ? 'tiered-auto' : 'candidate-only'
   const sourceRef = `auto-extract:${sessionId}:${fromSeq}-${toSeq}${hasExternalTaint ? ':tainted' : ''}`
 
-  // Include workspace active/candidate/disputed + global active entries for conflict/dedup checks
+  // Include workspace active/candidate/disputed/archived + global active entries for conflict/dedup/rejection checks
   const existingPool = [
     ...store.listEntries({ status: 'active', scope, limit: 5000 }),
     ...store.listEntries({ status: 'candidate', scope, limit: 5000 }),
     ...store.listEntries({ status: 'disputed', scope, limit: 5000 }),
+    ...store.listEntries({ status: 'archived', scope, limit: 5000 }),
     ...store.listEntries({ status: 'active', scope: 'global', limit: 5000 }),
   ].map((e) => ({
     entry: e,
@@ -638,6 +671,7 @@ export function admitExtractedItems(store, items, context) {
         : 'low'
       const rawTags = Array.isArray(item?.tags) ? item.tags.map((t) => String(t ?? '').trim()).filter(Boolean) : []
       const rawCited = Array.isArray(item?.citedFiles) ? item.citedFiles.map((f) => String(f ?? '').trim()).filter(Boolean) : []
+      const evidenceQuote = typeof item?.evidenceQuote === 'string' ? item.evidenceQuote.trim() : ''
 
       // Tier 3 hard drops
       if (!kind || !title || !content || title.length > MAX_PROPOSAL_TITLE_CHARS || content.length > MAX_PROPOSAL_CONTENT_CHARS) {
@@ -651,6 +685,7 @@ export function admitExtractedItems(store, items, context) {
       if (
         BOUNDARY_TAG_RE.test(title)
         || BOUNDARY_TAG_RE.test(content)
+        || BOUNDARY_TAG_RE.test(evidenceQuote)
         || rawTags.some((t) => BOUNDARY_TAG_RE.test(t))
         || rawCited.some((f) => BOUNDARY_TAG_RE.test(f))
       ) {
@@ -660,6 +695,7 @@ export function admitExtractedItems(store, items, context) {
       if (
         redactSecrets(title) !== title
         || redactSecrets(content) !== content
+        || redactSecrets(evidenceQuote) !== evidenceQuote
         || rawTags.some((t) => redactSecrets(t) !== t)
         || rawCited.some((f) => redactSecrets(f) !== f)
       ) {
@@ -677,15 +713,22 @@ export function admitExtractedItems(store, items, context) {
       const itemBigrams = bigramSet(`${title} ${content}`)
       let nearDup = null
       let hasPotentialConflict = false
+      let previouslyRejected = false
       for (const ex of existingPool) {
         const sim = jaccard(itemBigrams, ex.bigrams)
+        const minSize = Math.min(itemBigrams.size, ex.bigrams.size)
+        const containment = minSize >= 4 ? intersectionCount(itemBigrams, ex.bigrams) / minSize : 0
+        if (ex.entry.status === 'archived') {
+          if (ex.entry.scope === scope && (sim >= CONFLICT_JACCARD || containment >= CONFLICT_CONTAINMENT)) {
+            previouslyRejected = true
+          }
+          continue
+        }
         if (ex.entry.scope === scope && sim >= NEAR_DUPLICATE_JACCARD) {
           nearDup = ex.entry
           break
         }
-        if (ex.entry.status === 'active' || ex.entry.status === 'disputed') {
-          const minSize = Math.min(itemBigrams.size, ex.bigrams.size)
-          const containment = minSize >= 4 ? intersectionCount(itemBigrams, ex.bigrams) / minSize : 0
+        if (ex.entry.status === 'active' || ex.entry.status === 'disputed' || ex.entry.status === 'candidate') {
           if (sim >= CONFLICT_JACCARD || containment >= CONFLICT_CONTAINMENT) {
             hasPotentialConflict = true
           }
@@ -725,7 +768,7 @@ export function admitExtractedItems(store, items, context) {
         }
       }
 
-      // Evaluate all 7 Tier-2 hard gates
+      // Evaluate all 8 Tier-2 hard gates
       /** @type {string[]} */
       const candidateReasons = []
       if (admissionMode !== 'tiered-auto') candidateReasons.push('admission_mode_candidate_only')
@@ -742,11 +785,15 @@ export function admitExtractedItems(store, items, context) {
       if (requiresAnchor && (anchors.length === 0 || rejectedAnchors.length > 0)) {
         candidateReasons.push(anchors.length === 0 ? 'code_claim_missing_anchors' : 'code_claim_rejected_anchors')
       }
+      if (!requiresAnchor && !hasGroundedUserEvidence(evidenceQuote, userTexts)) {
+        candidateReasons.push('missing_human_evidence_quote')
+      }
+      if (previouslyRejected) candidateReasons.push('previously_rejected')
       if (hasPotentialConflict) candidateReasons.push('potential_conflict')
 
-      const nextTags = scopeHint === 'global' && !rawTags.includes('global-candidate')
-        ? [...rawTags, 'global-candidate']
-        : rawTags
+      const nextTags = [...rawTags]
+      if (scopeHint === 'global' && !nextTags.includes('global-candidate')) nextTags.push('global-candidate')
+      if (previouslyRejected && !nextTags.includes('previously-rejected')) nextTags.push('previously-rejected')
       const targetStatus = candidateReasons.length === 0 ? 'active' : 'candidate'
 
       const { entry } = store.upsertEntry({
