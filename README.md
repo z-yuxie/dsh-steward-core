@@ -1,6 +1,6 @@
 # @local/dsh-steward-core
 
-极简零依赖的 DeepSeek Harness（`0.3.0-rc.4`）跨会话记忆、只读记忆验真/整理子代理与独立跨家族剥离 CoT 审查插件（`v0.3.0`）。
+极简零依赖的 DeepSeek Harness（`0.3.0-rc.4`）跨会话记忆、只读记忆验真/整理子代理与独立跨家族剥离 CoT 审查插件（`v0.3.1`）。
 
 - **零外部运行时依赖**：纯现代 ESM `.js` + `// @ts-check` JSDoc，直接使用 Node `v24.22.x` 原生 `node:sqlite`。
 - **单库双态、克制边界**：宿主插件只做零 LLM 的**无状态单回合召回**、只读 `global` 共享骨架与严格隔离的工作区提案；所有生命周期收敛、评估审批与通用技能导入均在离线 CLI 完成。
@@ -22,13 +22,13 @@ dsh plugin --profile desktop add /path/to/dsh-steward-core
 - 环境变量 `DSH_STEWARD_DB` 优先；
 - 否则为 `<DSH_HOME || ~/.dsh>/steward/memory.db`。
 
-### 升级说明（`v0.2.x` → `v0.3.0`）
+### 升级说明（`v0.2.x / v0.3.0` → `v0.3.1`）
 
-> **重要**：`v0.3.0` 在 `cordis.patch.yml` 中新增了只读文件预设 **`preset-steward-memory-agent`**（仅允许 `read` / `glob` / `grep`）。从 `v0.2.x` 升级时，请在**完全退出 DSH Desktop** 后**重新执行一次 `dsh plugin --profile desktop add ...`**（让新 preset 写入 profile 补丁），再重启 Desktop。
+> **重要**：`v0.3.1` 在 `cordis.patch.yml` 中为 **`preset-steward-memory-agent`** 补齐了 DSH 只读文件工具提供方（`@deepseek-ai/dsh-tool-fs` 仅启用 `read: true` + `@deepseek-ai/dsh-tool-fs-search` + `tool-registry-native(allow: [read, glob, grep])`）。升级后请重新应用/加载插件补丁并重启 Desktop。
 
-- **SQLite 数据库**：无需删库；旧库原地幂等保留并自动补齐 `code_anchors` 与 `git_rev` 列。
+- **SQLite 数据库**：无需删库；旧库原地幂等保留。
 
-## v0.3.0 架构：1 确定性内核 + 3 只读能力子代理
+## v0.3.1 架构：1 确定性内核 + 3 只读能力子代理
 
 插件采用**两层正交作用域**：
 
@@ -43,7 +43,7 @@ dsh plugin --profile desktop add /path/to/dsh-steward-core
 | `reviewerModels` | `[]` | 异构审校模型列表（如 `['anthropic/claude-sonnet-4', 'openai/gpt-5']`）；未配置跨家族模型时返回 `verdict: 'INCONCLUSIVE'` |
 | `allowedModels` | `[]` | 可选审校模型白名单；非空时仅允许白名单内模型参与审查，过滤为空直接返回 `ERROR` |
 | `allowSameFamilyAdvisory` | `false` | **仅限宿主配置的人类豁免开关**（已从模型工具参数中移除 `allowSameFamily`）。开启后无跨家族模型时允许同家族运行，但成功结果强制返回 **`verdict: 'ADVISORY_PASS'`**（绝不与跨家族 `PASS` 同名） |
-| `memoryAgentPreset` | `'steward-memory-agent'` | 内置只读文件子代理预设（由 `cordis.patch.yml` 注册，仅放行 `read` / `glob` / `grep`，禁写禁 Shell 禁网），供出库验真与入库/离线整理复用 |
+| `memoryAgentPreset` | `'steward-memory-agent'` | 内置只读文件子代理预设（由 `cordis.patch.yml` 注册，挂载 `dsh-tool-fs` 只读模式 + `dsh-tool-fs-search` 并由 `tool-registry-native` 限定 `read` / `glob` / `grep`，禁写禁 Shell 禁网），供出库验真与入库/离线整理复用 |
 | `memoryAgentModel` | `null` | 可选的记忆子代理模型（如 `'anthropic/claude-haiku-4'`）；当 `allowedModels` 非空时受白名单强校验 |
 | `verifyMode` | `'on-drift'` | 前置召回核验策略：`'off'`（纯零 LLM）、`'on-drift'`（默认，仅代码锚点漂移时拉起 `memory-verifier`）、`'always'`（工作区/带锚点候选每次出库都核验） |
 | `verifyTimeoutMs` | `15000` | 记忆子代理硬超时（`1000..60000` ms）；超时/异常严格 Fail-Safe，不注入脏正文，仅保留无正文 `[SUSPECT id=...]` 路标指针 |
@@ -106,6 +106,8 @@ steward-core sleep --cwd /path/to/repo --days-stale 30 --days-archive 90
 steward-core pending --cwd /path/to/repo
 steward-core approve <id> --eval eval.json --require-eval
 steward-core reject <id>
+# 恢复误判或代码已改回的 stale 条目（若带代码锚点且传 --cwd，默认校验 fresh；可用 --force 跳过）
+steward-core restore <id> --cwd /path/to/repo
 
 # 原子覆写旧规则（不传 --scope / --cwd 时自动继承旧条目原 scope 与 kind；可选 --cited-files 重绑锚点）
 steward-core supersede <oldId> --title "新规则" --content "新内容" --cwd /path/to/repo --cited-files src/store.js,src/retrieval.js

@@ -101,6 +101,19 @@ function parseStructuredOrJson(raw) {
   return null
 }
 
+/** @template T @param {Promise<T>} promise @param {AbortSignal} signal @returns {Promise<T>} */
+function raceWithSignal(promise, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(signal.reason ?? new Error('aborted')); return }
+    const onAbort = () => reject(signal.reason ?? new Error('aborted'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(promise).then(
+      (val) => { signal.removeEventListener('abort', onAbort); resolve(val) },
+      (err) => { signal.removeEventListener('abort', onAbort); reject(err) },
+    )
+  })
+}
+
 /** @param {unknown} err */
 function isTimeoutError(err) {
   if (!err) return false
@@ -206,7 +219,16 @@ export function createMemorySubagentRunner(
         agentPreset: preset,
         ...(agentOptions ? { agentOptions } : {}),
       }
-      activation = await subagents.startActivation(spec)
+      const activationPromise = Promise.resolve().then(() => subagents.startActivation(spec))
+      activationPromise.then(
+        (late) => {
+          if (ac.signal.aborted && late?.dispose) {
+            Promise.resolve().then(() => late.dispose()).catch(() => {})
+          }
+        },
+        () => {},
+      )
+      activation = await raceWithSignal(activationPromise, ac.signal)
       childId = typeof activation?.childId === 'string' && activation.childId
         ? activation.childId
         : typeof activation?.agentId === 'string' && activation.agentId
@@ -214,18 +236,7 @@ export function createMemorySubagentRunner(
           : typeof activation?.agent?.id === 'string' ? activation.agent.id : ''
       if (childId) onActivationStart?.(childId)
 
-      const res = await new Promise((resolve, reject) => {
-        if (ac.signal.aborted) {
-          reject(ac.signal.reason ?? new Error('aborted'))
-          return
-        }
-        const onAbort = () => reject(ac.signal.reason ?? new Error('aborted'))
-        ac.signal.addEventListener('abort', onAbort, { once: true })
-        Promise.resolve(activation.result).then(
-          (val) => { ac.signal.removeEventListener('abort', onAbort); resolve(val) },
-          (err) => { ac.signal.removeEventListener('abort', onAbort); reject(err) },
-        )
-      })
+      const res = await raceWithSignal(Promise.resolve(activation.result), ac.signal)
       if (res?.stopReason !== 'completed') {
         throw new Error(`Memory agent stopped with '${String(res?.stopReason ?? 'unknown')}'${res?.diagnostic ? `: ${res.diagnostic}` : ''}`)
       }
@@ -246,7 +257,19 @@ export function createMemorySubagentRunner(
       if (signal) signal.removeEventListener('abort', onParentAbort)
       if (childId) onActivationEnd?.(childId)
       if (activation?.dispose) {
-        try { await activation.dispose() } catch { /* ignore cleanup error */ }
+        const disposeLimit = Math.min(2000, clampedTimeout)
+        let dt = null
+        try {
+          await Promise.race([
+            Promise.resolve().then(() => activation.dispose()),
+            new Promise((resolve) => {
+              dt = setTimeout(resolve, disposeLimit)
+              dt.unref?.()
+            }),
+          ])
+        } catch { /* ignore cleanup error */ } finally {
+          if (dt) clearTimeout(dt)
+        }
       }
     }
   }
@@ -379,7 +402,10 @@ export async function runMemoryVerifier(query, candidates, runner, { workspaceRo
   for (const r of bounded) {
     const d = byId.get(r.entry.id)
     if (!d) { omitted.push(r); continue }
-    if (d.verdict === 'KEEP') kept.push({ result: r, brief: d.brief, reason: d.reason })
+    if (d.verdict === 'KEEP') {
+      if (r.anchorStatus === 'drifted' && !d.brief) { omitted.push(r); continue }
+      kept.push({ result: r, brief: d.brief, reason: d.reason })
+    }
     else if (d.verdict === 'STALE') staled.push({ result: r, reason: d.reason })
     else dropped.push({ result: r, reason: d.reason })
   }
@@ -600,124 +626,166 @@ export function applyCurationPlan(store, plan, { scope, workspaceRoot = null, al
   const mode = plan?.mode === 'consolidate' ? 'consolidate' : 'candidates'
   const allowedActions = mode === 'consolidate' ? CONSOLIDATE_ACTIONS : CANDIDATE_ACTIONS
 
-  for (const act of Array.isArray(plan?.actions) ? plan.actions : []) {
-    const id = String(act?.id ?? '')
-    const action = String(act?.action ?? '').toUpperCase()
-    if (!id || !allowedActions.has(action)) {
-      skipped.push({ id, action, reason: `action '${action}' not allowed in mode '${mode}'` })
-      continue
-    }
-    if (action === 'KEEP' || action === 'DEFER') {
-      skipped.push({ id, action, reason: 'no-op action' })
-      continue
-    }
-
-    const entry = store.getEntry(id)
-    if (!entry) { skipped.push({ id, action, reason: 'entry not found' }); continue }
-    if (entry.scope !== scope) { skipped.push({ id, action, reason: 'cross-scope mutation denied' }); continue }
-    if (entry.locked) { skipped.push({ id, action, reason: 'locked entry cannot be mutated' }); continue }
-    if (entry.status === 'archived' || entry.status === 'superseded') {
-      skipped.push({ id, action, reason: `cannot mutate ${entry.status} entry` })
-      continue
-    }
-
-    if (action === 'APPROVE') {
-      if (entry.status !== 'candidate') { skipped.push({ id, action, reason: `expected candidate, got ${entry.status}` }); continue }
-      store.setStatus(id, 'active')
-      applied.push({ id, action })
-      continue
-    }
-
-    if (action === 'REJECT') {
-      if (entry.status !== 'candidate') { skipped.push({ id, action, reason: `expected candidate, got ${entry.status}` }); continue }
-      store.setStatus(id, 'archived')
-      applied.push({ id, action })
-      continue
-    }
-
-    if (action === 'ARCHIVE') {
-      if (entry.status !== 'active' && entry.status !== 'stale') { skipped.push({ id, action, reason: `expected active/stale, got ${entry.status}` }); continue }
-      store.setStatus(id, 'archived')
-      applied.push({ id, action })
-      continue
-    }
-
-    if (action === 'SUPERSEDE') {
-      const nextTitle = typeof act.title === 'string' && act.title.trim() ? act.title.trim() : entry.title
-      const nextContent = typeof act.content === 'string' && act.content.trim() ? act.content.trim() : entry.content
-      if (!nextTitle || nextTitle.length > MAX_PROPOSAL_TITLE_CHARS || !nextContent || nextContent.length > MAX_PROPOSAL_CONTENT_CHARS) {
-        skipped.push({ id, action, reason: 'invalid title/content length' })
+  store._tx(() => {
+    for (const act of Array.isArray(plan?.actions) ? plan.actions : []) {
+      const id = String(act?.id ?? '')
+      const action = String(act?.action ?? '').toUpperCase()
+      if (!id || !allowedActions.has(action)) {
+        skipped.push({ id, action, reason: `action '${action}' not allowed in mode '${mode}'` })
         continue
       }
-      if (redactSecrets(nextTitle) !== nextTitle || redactSecrets(nextContent) !== nextContent) {
-        skipped.push({ id, action, reason: 'secret material detected in replacement' })
+      if (action === 'KEEP' || action === 'DEFER') {
+        skipped.push({ id, action, reason: 'no-op action' })
         continue
       }
 
-      /** @type {Record<string, any>} */
-      let anchorProps = {}
-      if (Array.isArray(act.citedFiles) && act.citedFiles.length > 0) {
-        if (!workspaceRoot) { skipped.push({ id, action, reason: 'citedFiles requires workspaceRoot' }); continue }
-        const captured = captureCodeAnchors(workspaceRoot, act.citedFiles)
-        if (captured.rejected.length > 0) {
-          skipped.push({ id, action, reason: `invalid citedFiles: ${captured.rejected.map((r) => r.raw).join(', ')}` })
-          continue
-        }
-        anchorProps = { codeAnchors: captured.anchors, gitRev: captured.gitRev }
-      } else if (mode === 'candidates' && entry.codeAnchors.length > 0) {
-        anchorProps = { codeAnchors: entry.codeAnchors, gitRev: entry.gitRev }
+      const entry = store.getEntry(id)
+      if (!entry) { skipped.push({ id, action, reason: 'entry not found' }); continue }
+      if (entry.scope !== scope) { skipped.push({ id, action, reason: 'cross-scope mutation denied' }); continue }
+      if (entry.locked) { skipped.push({ id, action, reason: 'locked entry cannot be mutated' }); continue }
+      if (entry.status === 'archived' || entry.status === 'superseded') {
+        skipped.push({ id, action, reason: `cannot mutate ${entry.status} entry` })
+        continue
       }
 
-      const nextKind = typeof act.kind === 'string' && ENTRY_KINDS.includes(/** @type {any} */ (act.kind)) ? act.kind : entry.kind
-      const nextTags = Array.isArray(act.tags) && act.tags.length ? act.tags : entry.tags
-
-      if (mode === 'candidates') {
+      if (action === 'APPROVE') {
         if (entry.status !== 'candidate') { skipped.push({ id, action, reason: `expected candidate, got ${entry.status}` }); continue }
-        const targetId = typeof act.targetId === 'string' ? act.targetId.trim() : ''
-        const target = targetId ? store.getEntry(targetId) : null
-        if (!target || target.scope !== scope) { skipped.push({ id, action, reason: 'targetId missing or cross-scope' }); continue }
-        if (target.locked || target.status !== 'active') {
-          skipped.push({ id, action, reason: `targetId must be unlocked active entry (got ${target.status}${target.locked ? ',locked' : ''})` })
+        store.setStatus(id, 'active')
+        applied.push({ id, action })
+        continue
+      }
+
+      if (action === 'REJECT') {
+        if (entry.status !== 'candidate') { skipped.push({ id, action, reason: `expected candidate, got ${entry.status}` }); continue }
+        store.setStatus(id, 'archived')
+        applied.push({ id, action })
+        continue
+      }
+
+      if (action === 'ARCHIVE') {
+        if (entry.status !== 'active' && entry.status !== 'stale') { skipped.push({ id, action, reason: `expected active/stale, got ${entry.status}` }); continue }
+        store.setStatus(id, 'archived')
+        applied.push({ id, action })
+        continue
+      }
+
+      if (action === 'SUPERSEDE') {
+        const nextTitle = typeof act.title === 'string' && act.title.trim() ? act.title.trim() : entry.title
+        const nextContent = typeof act.content === 'string' && act.content.trim() ? act.content.trim() : entry.content
+        if (!nextTitle || nextTitle.length > MAX_PROPOSAL_TITLE_CHARS || !nextContent || nextContent.length > MAX_PROPOSAL_CONTENT_CHARS) {
+          skipped.push({ id, action, reason: 'invalid title/content length' })
           continue
         }
-        try {
-          const { newEntry } = store.supersedeEntry(target.id, {
-            kind: nextKind,
-            scope,
-            title: nextTitle,
-            content: nextContent,
-            tags: nextTags,
-            sourceRef: entry.sourceRef || `curator:supersede:${id}`,
-            ...anchorProps,
-          })
-          if (newEntry.id !== id) {
-            store.setStatus(id, 'archived')
+        if (redactSecrets(nextTitle) !== nextTitle || redactSecrets(nextContent) !== nextContent) {
+          skipped.push({ id, action, reason: 'secret material detected in replacement' })
+          continue
+        }
+
+        const nextKind = typeof act.kind === 'string' && ENTRY_KINDS.includes(/** @type {any} */ (act.kind)) ? act.kind : entry.kind
+        const nextTags = Array.isArray(act.tags) && act.tags.length ? act.tags : entry.tags
+
+        if (mode === 'candidates') {
+          if (entry.status !== 'candidate') { skipped.push({ id, action, reason: `expected candidate, got ${entry.status}` }); continue }
+          const targetId = typeof act.targetId === 'string' ? act.targetId.trim() : ''
+          const target = targetId ? store.getEntry(targetId) : null
+          if (!target || target.scope !== scope) { skipped.push({ id, action, reason: 'targetId missing or cross-scope' }); continue }
+          if (target.locked || target.status !== 'active') {
+            skipped.push({ id, action, reason: `targetId must be unlocked active entry (got ${target.status}${target.locked ? ',locked' : ''})` })
+            continue
           }
-          applied.push({ id, action, newEntryId: newEntry.id })
-        } catch (err) {
-          skipped.push({ id, action, reason: err instanceof Error ? err.message : String(err) })
-        }
-      } else {
-        if (entry.status !== 'active' && entry.status !== 'stale') {
-          skipped.push({ id, action, reason: `expected active/stale, got ${entry.status}` })
-          continue
-        }
-        try {
-          const { newEntry } = store.supersedeEntry(id, {
-            kind: nextKind,
-            scope,
-            title: nextTitle,
-            content: nextContent,
-            tags: nextTags,
-            sourceRef: entry.sourceRef || `curator:consolidate:${id}`,
-            ...anchorProps,
-          })
-          applied.push({ id, action, newEntryId: newEntry.id })
-        } catch (err) {
-          skipped.push({ id, action, reason: err instanceof Error ? err.message : String(err) })
+
+          /** @type {Record<string, any>} */
+          let anchorProps = {}
+          if (Array.isArray(act.citedFiles)) {
+            if (act.citedFiles.length === 0) {
+              anchorProps = { codeAnchors: [], gitRev: null }
+            } else {
+              if (!workspaceRoot) { skipped.push({ id, action, reason: 'citedFiles requires workspaceRoot' }); continue }
+              const captured = captureCodeAnchors(workspaceRoot, act.citedFiles)
+              if (captured.rejected.length > 0) {
+                skipped.push({ id, action, reason: `invalid citedFiles: ${captured.rejected.map((r) => r.raw).join(', ')}` })
+                continue
+              }
+              anchorProps = { codeAnchors: captured.anchors, gitRev: captured.gitRev }
+            }
+          } else {
+            const rewroteText = act.title !== undefined || act.content !== undefined
+            if (rewroteText && (entry.codeAnchors.length > 0 || target.codeAnchors.length > 0)) {
+              skipped.push({ id, action, reason: 'rewriting an anchored entry requires citedFiles (or explicit citedFiles: [] to unanchor)' })
+              continue
+            }
+            if (!rewroteText && entry.codeAnchors.length > 0) {
+              const check = verifyEntryAnchors(entry, workspaceRoot)
+              if (check.status !== 'fresh') {
+                skipped.push({ id, action, reason: 'candidate anchors are stale or unverified; provide citedFiles' })
+                continue
+              }
+              anchorProps = { codeAnchors: entry.codeAnchors, gitRev: entry.gitRev }
+            } else if (!rewroteText && target.codeAnchors.length > 0) {
+              skipped.push({ id, action, reason: 'replacing an anchored target requires citedFiles (or explicit citedFiles: [] to unanchor)' })
+              continue
+            }
+          }
+
+          try {
+            const { newEntry } = store.supersedeEntry(target.id, {
+              kind: nextKind,
+              scope,
+              title: nextTitle,
+              content: nextContent,
+              tags: nextTags,
+              sourceRef: entry.sourceRef || `curator:supersede:${id}`,
+              ...anchorProps,
+            })
+            if (newEntry.id !== id) {
+              store.setStatus(id, 'archived')
+            }
+            applied.push({ id, action, newEntryId: newEntry.id })
+          } catch (err) {
+            skipped.push({ id, action, reason: err instanceof Error ? err.message : String(err) })
+          }
+        } else {
+          if (entry.status !== 'active' && entry.status !== 'stale') {
+            skipped.push({ id, action, reason: `expected active/stale, got ${entry.status}` })
+            continue
+          }
+
+          /** @type {Record<string, any>} */
+          let anchorProps = {}
+          if (Array.isArray(act.citedFiles)) {
+            if (act.citedFiles.length === 0) {
+              anchorProps = { codeAnchors: [], gitRev: null }
+            } else {
+              if (!workspaceRoot) { skipped.push({ id, action, reason: 'citedFiles requires workspaceRoot' }); continue }
+              const captured = captureCodeAnchors(workspaceRoot, act.citedFiles)
+              if (captured.rejected.length > 0) {
+                skipped.push({ id, action, reason: `invalid citedFiles: ${captured.rejected.map((r) => r.raw).join(', ')}` })
+                continue
+              }
+              anchorProps = { codeAnchors: captured.anchors, gitRev: captured.gitRev }
+            }
+          } else if (entry.codeAnchors.length > 0) {
+            skipped.push({ id, action, reason: 'superseding an anchored entry requires citedFiles (or explicit citedFiles: [] to unanchor)' })
+            continue
+          }
+
+          try {
+            const { newEntry } = store.supersedeEntry(id, {
+              kind: nextKind,
+              scope,
+              title: nextTitle,
+              content: nextContent,
+              tags: nextTags,
+              sourceRef: entry.sourceRef || `curator:consolidate:${id}`,
+              ...anchorProps,
+            })
+            applied.push({ id, action, newEntryId: newEntry.id })
+          } catch (err) {
+            skipped.push({ id, action, reason: err instanceof Error ? err.message : String(err) })
+          }
         }
       }
     }
-  }
+  })
   return { applied, skipped }
 }

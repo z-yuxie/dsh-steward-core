@@ -120,6 +120,18 @@ export function resolveAgentScope(ctx, agent, internalSessions, internalPresets 
   return resolveAgentContext(ctx, agent, internalSessions, internalPresets).scope
 }
 
+/** @param {any} entry @param {string | null} callerScope */
+function canAutoStale(entry, callerScope) {
+  return Boolean(
+    entry
+    && callerScope
+    && callerScope !== 'global'
+    && entry.scope === callerScope
+    && entry.status === 'active'
+    && !entry.locked,
+  )
+}
+
 /** @param {ReturnType<typeof normalizeConfig>} config */
 function resolveMemoryAgentModel(config) {
   const allowSet = new Set(config.allowedModels.map((m) => modelParts(m).key).filter(Boolean))
@@ -291,7 +303,7 @@ export function apply(ctx, rawConfig = {}) {
         const needsVerify = config.verifyMode === 'off'
           ? []
           : recalledRaw.results.filter((r) => (config.verifyMode === 'always'
-            ? (r.entry.scope === callerScope || r.entry.codeAnchors.length > 0 || r.anchorStatus === 'drifted')
+            ? (r.entry.scope === callerScope && callerScope !== 'global')
             : r.anchorStatus === 'drifted'))
         const canRunVerifier = Boolean(
           needsVerify.length > 0
@@ -309,9 +321,9 @@ export function apply(ctx, rawConfig = {}) {
           if (needsVerify.length > 0 && !modelCheck.ok) {
             ctx.logger?.warn?.(`[steward-core] memory verifier skipped: ${modelCheck.reason}`)
           }
-          // Deterministic v0.2.2 fallback when subagents service/preset is unavailable or verifyMode='off'
+          // Deterministic fallback when subagents service/preset is unavailable or verifyMode='off'
           for (const r of recalledRaw.results) {
-            if (r.anchorStatus === 'drifted' && r.entry.status === 'active' && !r.entry.locked) {
+            if (r.anchorStatus === 'drifted' && canAutoStale(r.entry, callerScope)) {
               store.setStatus(r.entry.id, 'stale')
             }
           }
@@ -358,23 +370,23 @@ export function apply(ctx, rawConfig = {}) {
           })
           const vRes = await runMemoryVerifier(query, needsVerify, runner, { workspaceRoot })
           for (const s of vRes.staled) {
-            if (s.result.entry.status === 'active' && !s.result.entry.locked) store.setStatus(s.result.entry.id, 'stale')
+            if (canAutoStale(s.result.entry, callerScope)) store.setStatus(s.result.entry.id, 'stale')
           }
           /** @type {import('./types.js').MemoryEntry[]} */ const suspectPointers = []
           for (const o of vRes.omitted) {
             if (o.anchorStatus === 'drifted') {
-              if (o.entry.status === 'active' && !o.entry.locked) store.setStatus(o.entry.id, 'stale')
+              if (canAutoStale(o.entry, callerScope)) store.setStatus(o.entry.id, 'stale')
               suspectPointers.push(o.entry)
             }
           }
           const keptById = new Map(vRes.kept.map((k) => [k.result.entry.id, k]))
-          /** @type {Array<{ entry: import('./types.js').MemoryEntry, brief?: string }>} */
+          /** @type {Array<{ entry: import('./types.js').MemoryEntry, brief?: string, verified?: boolean }>} */
           const finalItems = []
           for (const r of recalledRaw.results) {
-            if (!verifyIds.has(r.entry.id)) finalItems.push({ entry: r.entry })
+            if (!verifyIds.has(r.entry.id)) finalItems.push({ entry: r.entry, verified: false })
             else {
               const k = keptById.get(r.entry.id)
-              if (k) finalItems.push({ entry: r.entry, brief: k.brief })
+              if (k) finalItems.push({ entry: r.entry, brief: k.brief, verified: true })
             }
           }
           const formatted = formatVerifiedRecall(finalItems, {
@@ -505,7 +517,14 @@ export function apply(ctx, rawConfig = {}) {
           if (!content || content.length > MAX_PROPOSAL_CONTENT_CHARS) {
             return { entry: null, deduplicated: false, denied: true, reason: `content must be 1..${MAX_PROPOSAL_CONTENT_CHARS} characters` }
           }
-          if (redactSecrets(title) !== title || redactSecrets(content) !== content) {
+          const sourceRef = typeof args.sourceRef === 'string' ? args.sourceRef : 'agent:steward_propose'
+          const rawTags = Array.isArray(args.tags) ? args.tags.map((t) => String(t)) : []
+          if (
+            redactSecrets(title) !== title
+            || redactSecrets(content) !== content
+            || redactSecrets(sourceRef) !== sourceRef
+            || rawTags.some((t) => redactSecrets(t) !== t)
+          ) {
             return { entry: null, deduplicated: false, denied: true, reason: 'secret material detected in proposal; redact before proposing' }
           }
 
@@ -690,23 +709,19 @@ export function apply(ctx, rawConfig = {}) {
           const agentPresets = ctx.get?.('agentPresets')
           const modelCheck = resolveMemoryAgentModel(config)
           if (!subagents || typeof subagents.startActivation !== 'function' || !exec?.agent) {
-            const fallback = formatTurnRecall(store, query, {
-              scope: requestedScope || callerScope,
-              scopes: requestedScope ? [requestedScope] : allowed,
-              topK,
-              maxChars: config.recallMaxChars,
-              includeStale: Boolean(args.includeStale),
-              recordHits: false,
-              workspaceRoot,
-              persistStaleOnDrift: false,
-            })
+            const nonDrifted = recalled.results.filter((r) => r.anchorStatus !== 'drifted')
+            const drifted = recalled.results.filter((r) => r.anchorStatus === 'drifted')
+            const fallback = formatVerifiedRecall(
+              nonDrifted.map((r) => ({ entry: r.entry, verified: false })),
+              { maxChars: config.recallMaxChars, suspectPointers: drifted.map((r) => r.entry) },
+            )
             return {
               mode: 'deterministic_fallback',
               verifierStatus: 'unavailable',
-              verified: fallback.items.filter((r) => r.anchorStatus !== 'drifted').map((r) => ({ entry: toJsonEntry(r.entry), anchorStatus: r.anchorStatus })),
+              verified: nonDrifted.map((r) => ({ entry: toJsonEntry(r.entry), anchorStatus: r.anchorStatus, verified: false })),
               staled: [],
               dropped: [],
-              suspectPointers: fallback.items.filter((r) => r.anchorStatus === 'drifted').map((r) => ({ id: r.entry.id, title: r.entry.title, driftedAnchors: r.driftedAnchors })),
+              suspectPointers: drifted.map((r) => ({ id: r.entry.id, title: r.entry.title, driftedAnchors: r.driftedAnchors })),
               text: fallback.text,
             }
           }
@@ -726,18 +741,21 @@ export function apply(ctx, rawConfig = {}) {
             onActivationEnd: (childId) => internalSubagentSessions.delete(childId),
           })
           const vRes = await runMemoryVerifier(query, recalled.results, runner, { workspaceRoot })
+          const staledOut = []
           for (const s of vRes.staled) {
-            if (s.result.entry.status === 'active' && !s.result.entry.locked) store.setStatus(s.result.entry.id, 'stale')
+            const persisted = canAutoStale(s.result.entry, callerScope)
+            if (persisted) store.setStatus(s.result.entry.id, 'stale')
+            staledOut.push({ id: s.result.entry.id, title: s.result.entry.title, reason: s.reason, persisted })
           }
           const suspectPointers = []
           for (const o of vRes.omitted) {
             if (o.anchorStatus === 'drifted') {
-              if (o.entry.status === 'active' && !o.entry.locked) store.setStatus(o.entry.id, 'stale')
+              if (canAutoStale(o.entry, callerScope)) store.setStatus(o.entry.id, 'stale')
               suspectPointers.push(o.entry)
             }
           }
           const formatted = formatVerifiedRecall(
-            vRes.kept.map((k) => ({ entry: k.result.entry, brief: k.brief })),
+            vRes.kept.map((k) => ({ entry: k.result.entry, brief: k.brief, verified: true })),
             { maxChars: config.recallMaxChars, suspectPointers },
           )
           if (formatted.items.length) store.recordHit(formatted.items.map((e) => e.id))
@@ -745,8 +763,8 @@ export function apply(ctx, rawConfig = {}) {
             mode: 'verified',
             verifierStatus: vRes.status,
             ...(vRes.error ? { error: vRes.error } : {}),
-            verified: vRes.kept.map((k) => ({ entry: toJsonEntry(k.result.entry), brief: k.brief, reason: k.reason })),
-            staled: vRes.staled.map((s) => ({ id: s.result.entry.id, title: s.result.entry.title, reason: s.reason })),
+            verified: vRes.kept.map((k) => ({ entry: toJsonEntry(k.result.entry), brief: k.brief, reason: k.reason, verified: true })),
+            staled: staledOut,
             dropped: vRes.dropped.map((d) => ({ id: d.result.entry.id, title: d.result.entry.title, reason: d.reason })),
             suspectPointers: suspectPointers.map((e) => ({ id: e.id, title: e.title })),
             text: formatted.text,

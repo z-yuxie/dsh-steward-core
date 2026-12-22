@@ -167,7 +167,7 @@ test('parseVerifierDecisions and runMemoryVerifier fail closed and never silentl
     assert.equal(res.omitted[0].entry.id, c.id)
 
     const formatted = formatVerifiedRecall(
-      res.kept.map((k) => ({ entry: k.result.entry, brief: k.brief })),
+      res.kept.map((k) => ({ entry: k.result.entry, brief: k.brief, verified: true })),
       { maxChars: 1800, suspectPointers: [b] },
     )
     assert.match(formatted.text, /\[fact,verified\] Alpha fact: Short alpha brief\./)
@@ -440,6 +440,234 @@ test('CLI curate-packet and apply-plan work end-to-end', () => {
     const verify = new StewardStore(dbPath)
     assert.equal(verify.getEntry(cand.id)?.status, 'active')
     verify.close()
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
+})
+
+test('v0.3.1 regressions: preset fs tools, global protection, supersede collisions, full-pool anchors, brief/label/fallback, hard start timeout, tx rollback, secret tags/sourceRef, realpath scope, CLI restore', async () => {
+  // 1. cordis.patch.yml mounts real read-only tool providers BEFORE tool-registry-native
+  const patchText = fs.readFileSync(path.resolve(path.dirname(CLI_PATH), '..', 'cordis.patch.yml'), 'utf8')
+  const fsIdx = patchText.indexOf('@deepseek-ai/dsh-tool-fs')
+  const searchIdx = patchText.indexOf('@deepseek-ai/dsh-tool-fs-search')
+  const regIdx = patchText.indexOf('@deepseek-ai/dsh-tool-registry-native')
+  assert.ok(fsIdx > 0 && searchIdx > 0 && regIdx > fsIdx && regIdx > searchIdx)
+  assert.match(patchText, /read:\s*true/)
+  assert.match(patchText, /readImage:\s*false/)
+  assert.match(patchText, /write:\s*false/)
+  assert.match(patchText, /edit:\s*false/)
+  assert.match(patchText, /applyPatch:\s*false/)
+
+  // 2. Hard timeout covers hung startActivation() AND disposes late activation
+  let lateDisposed = false
+  const hungSubagents = {
+    startActivation() {
+      return new Promise((resolve) => {
+        const t = setTimeout(() => resolve({
+          childId: 'late-child',
+          result: Promise.resolve({ stopReason: 'completed', structured: { decisions: [] } }),
+          dispose: async () => { lateDisposed = true },
+        }), 1100)
+        t.unref?.()
+      })
+    },
+  }
+  const t0 = Date.now()
+  const hungRunner = createMemorySubagentRunner(hungSubagents, makeAgent('p'), {
+    agentPreset: 'steward-memory-agent',
+    timeoutMs: 1000,
+  })
+  await assert.rejects(
+    () => hungRunner({ role: 'verifier', prompt: 'hi', outputSchema: { type: 'object' } }),
+    (err) => err.name === 'TimeoutError',
+  )
+  assert.ok(Date.now() - t0 < 1500)
+  await new Promise((r) => setTimeout(r, 250))
+  assert.equal(lateDisposed, true)
+
+  const tmp = makeTempDir('steward-v031-')
+  const repo = path.join(tmp, 'repo')
+  initFakeGitRepo(repo, '4'.repeat(40))
+  fs.mkdirSync(path.join(repo, 'src'), { recursive: true })
+  const codeFile = path.join(repo, 'src', 'core.js')
+  fs.writeFileSync(codeFile, 'export const mode = "v1";\n')
+  const { scope } = resolveWorkspaceScope(repo)
+  const dbPath = path.join(tmp, 'v031.db')
+
+  try {
+    // 3. symlink/realpath scope canonicalization (skip only if OS denies symlink privilege)
+    const linkAlias = path.join(tmp, 'repo-alias')
+    let symlinkOk = false
+    try {
+      fs.symlinkSync(repo, linkAlias, process.platform === 'win32' ? 'junction' : 'dir')
+      symlinkOk = true
+    } catch (err) {
+      if (!(err && (err.code === 'EPERM' || err.code === 'EACCES'))) throw err
+    }
+    if (symlinkOk) {
+      assert.equal(resolveWorkspaceScope(linkAlias).scope, scope)
+    }
+
+    const store = new StewardStore(dbPath)
+    const cap = captureCodeAnchors(repo, ['src/core.js'])
+
+    // 4. supersedeEntry collision guards (locked / archived / superseded / other active)
+    const activeSrc = store.upsertEntry({ kind: 'fact', status: 'active', scope, title: 'Src', content: 'Original source.', tags: ['src'] }).entry
+    const lockedCol = store.upsertEntry({ kind: 'rule', status: 'active', scope, locked: true, title: 'Locked T', content: 'Locked C.', tags: ['lock'] }).entry
+    const archivedCol = store.upsertEntry({ kind: 'fact', status: 'archived', scope, title: 'Arch T', content: 'Arch C.', tags: ['arch'] }).entry
+    const activeCol = store.upsertEntry({ kind: 'fact', status: 'active', scope, title: 'Act T', content: 'Act C.', tags: ['act'] }).entry
+    assert.throws(() => store.supersedeEntry(activeSrc.id, { kind: 'fact', title: 'Locked T', content: 'Locked C.' }), /locked/)
+    assert.throws(() => store.supersedeEntry(activeSrc.id, { kind: 'fact', title: 'Arch T', content: 'Arch C.' }), /archived/)
+    assert.throws(() => store.supersedeEntry(activeSrc.id, { kind: 'fact', title: 'Act T', content: 'Act C.' }), /active/)
+    assert.equal(store.getEntry(activeSrc.id)?.status, 'active')
+    assert.equal(store.getEntry(lockedCol.id)?.locked, true)
+    assert.equal(store.getEntry(archivedCol.id)?.status, 'archived')
+    assert.equal(store.getEntry(activeCol.id)?.status, 'active')
+
+    // 5. Full-pool anchor check: 16 similar active entries + 1 drifted anchored entry ranked > #16
+    const poolScope = 'ws:pool-test'
+    for (let i = 0; i < 16; i++) {
+      store.upsertEntry({
+        kind: 'fact', status: 'active', scope,
+        title: `sharedtoken item ${i}`, content: `sharedtoken sharedtoken sharedtoken filler ${i}`,
+        tags: ['sharedtoken'],
+      })
+    }
+    const buriedAnchored = store.upsertEntry({
+      kind: 'pitfall', status: 'active', scope,
+      title: 'sharedtoken buried pitfall', content: 'sharedtoken DIRTY_BURIED_BODY note.',
+      tags: ['sharedtoken', 'unique_buried'], codeAnchors: cap.anchors, gitRev: cap.gitRev,
+    }).entry
+    // Mutate file so buriedAnchored is drifted
+    fs.writeFileSync(codeFile, 'export const mode = "v2";\n')
+
+    const poolRecall = recallMemories(store, 'sharedtoken unique_buried', {
+      scope, workspaceRoot: repo, topK: 20, recordHits: true,
+    })
+    const bHit = poolRecall.results.find((r) => r.entry.id === buriedAnchored.id)
+    assert.ok(bHit)
+    assert.equal(bHit.anchorStatus, 'drifted')
+    assert.equal(store.getEntry(buriedAnchored.id)?.hits, 0)
+
+    // 6. Curation anchor preservation + explicit unanchor + whole-plan tx rollback
+    const anchoredCand = store.upsertEntry({ kind: 'pitfall', status: 'candidate', scope, title: 'Cand A', content: 'Old cand body.', codeAnchors: cap.anchors, gitRev: cap.gitRev }).entry
+    const anchoredAct = store.upsertEntry({ kind: 'fact', status: 'active', scope, title: 'Act A', content: 'Old act body.', codeAnchors: cap.anchors, gitRev: cap.gitRev }).entry
+    const rewriteSkip = applyCurationPlan(store, {
+      mode: 'candidates',
+      actions: [{ id: anchoredCand.id, action: 'SUPERSEDE', targetId: anchoredAct.id, title: 'Rewritten A', content: 'New body without citedFiles.' }],
+    }, { scope, workspaceRoot: repo })
+    assert.equal(rewriteSkip.applied.length, 0)
+    assert.match(rewriteSkip.skipped[0].reason, /citedFiles/)
+
+    const consDropSkip = applyCurationPlan(store, {
+      mode: 'consolidate',
+      actions: [{ id: anchoredAct.id, action: 'SUPERSEDE', title: 'New Act A', content: 'Consolidated without citedFiles.' }],
+    }, { scope, workspaceRoot: repo })
+    assert.equal(consDropSkip.applied.length, 0)
+    assert.match(consDropSkip.skipped[0].reason, /citedFiles/)
+
+    const explicitUnanchor = applyCurationPlan(store, {
+      mode: 'consolidate',
+      actions: [{ id: anchoredAct.id, action: 'SUPERSEDE', title: 'Unanchored A', content: 'Now a pure plan.', citedFiles: [] }],
+    }, { scope, workspaceRoot: repo })
+    assert.equal(explicitUnanchor.applied.length, 1)
+    assert.deepEqual(store.getEntry(explicitUnanchor.applied[0].newEntryId)?.codeAnchors, [])
+
+    // Whole-plan rollback on unexpected DB error inside tx
+    const txCand = store.upsertEntry({ kind: 'fact', status: 'candidate', scope, title: 'Tx cand', content: 'Rollback me.' }).entry
+    const txCand2 = store.upsertEntry({ kind: 'fact', status: 'candidate', scope, title: 'Tx cand 2', content: 'Boom.' }).entry
+    const origSetStatus = store.setStatus.bind(store)
+    store.setStatus = (id, status) => {
+      if (id === txCand2.id) throw new Error('SQLITE_BUSY')
+      return origSetStatus(id, status)
+    }
+    assert.throws(() => applyCurationPlan(store, {
+      mode: 'candidates',
+      actions: [
+        { id: txCand.id, action: 'APPROVE' },
+        { id: txCand2.id, action: 'APPROVE' },
+      ],
+    }, { scope, workspaceRoot: repo }), /SQLITE_BUSY/)
+    store.setStatus = origSetStatus
+    assert.equal(store.getEntry(txCand.id)?.status, 'candidate') // rolled back!
+
+    // 7. Global entry NEVER mutated to stale by steward_verify_recall or agent/pre-step
+    const globalRule = store.upsertEntry({
+      kind: 'rule', status: 'active', scope: 'global',
+      title: 'globalprotect rule', content: 'Globalprotect invariant stays active.',
+      tags: ['globalprotect'],
+    }).entry
+    // Also test drifted KEEP with empty brief -> moved to omitted -> body-less SUSPECT
+    const keepEmptyBrief = await runMemoryVerifier('globalprotect', [{
+      entry: buriedAnchored, score: 1, rrfScore: 1, geoScore: 0, decayFactor: 1, novelty: 1,
+      sources: ['fts'], anchorStatus: 'drifted', driftedAnchors: [{ path: 'src/core.js', reason: 'modified' }],
+    }], async () => ({
+      decisions: [{ id: buriedAnchored.id, verdict: 'KEEP', reason: 'trust me' }],
+    }))
+    assert.equal(keepEmptyBrief.kept.length, 0)
+    assert.equal(keepEmptyBrief.omitted.length, 1)
+    assert.equal(poolScope, 'ws:pool-test')
+    store.close()
+
+    // Test fallback leak fix (no subagents service): steward_verify_recall omits drifted body text & does NOT stamp passthrough as verified
+    const ctxNoSub = createMockHost(new Map([['sess-fb', repo]]))
+    plugin.apply(ctxNoSub, { dbPath })
+    try {
+      const propose = ctxNoSub.getTool('steward_propose')
+      // Secret guard covers sourceRef and tags
+      const badTag = await propose.execute({ kind: 'pitfall', title: 'Ok', content: 'Clean content', tags: ['sk-1234567890abcdefghijklmnop'] }, { agent: makeAgent('fb') })
+      assert.equal(badTag.denied, true)
+      const badSrc = await propose.execute({ kind: 'pitfall', title: 'Ok', content: 'Clean content', sourceRef: 'Bearer abc1234567890' }, { agent: makeAgent('fb') })
+      assert.equal(badSrc.denied, true)
+
+      const vTool = ctxNoSub.getTool('steward_verify_recall')
+      const fb = await vTool.execute({ query: 'sharedtoken unique_buried', topK: 20 }, { agent: makeAgent('fb') })
+      assert.equal(fb.mode, 'deterministic_fallback')
+      assert.doesNotMatch(fb.text, /DIRTY_BURIED_BODY/)
+      assert.match(fb.text, new RegExp(`\\[SUSPECT id=${buriedAnchored.id}\\]`))
+      assert.doesNotMatch(fb.text, /,verified\]/)
+    } finally {
+      await ctxNoSub.dispose()
+    }
+
+    // Test global entry protection when subagent returns STALE
+    const ctxGlobal = createMockHost(new Map([['sess-g', repo]]), {
+      subagents: {
+        async startActivation() {
+          return {
+            childId: 'g-child',
+            result: Promise.resolve({
+              stopReason: 'completed',
+              structured: { decisions: [{ id: globalRule.id, verdict: 'STALE', reason: 'wrongly flagged' }] },
+            }),
+            dispose: async () => {},
+          }
+        },
+      },
+      agentPresets: { has: async (id) => id === 'steward-memory-agent' },
+    })
+    plugin.apply(ctxGlobal, { dbPath, verifyMode: 'always' })
+    try {
+      const vTool = ctxGlobal.getTool('steward_verify_recall')
+      const vRes = await vTool.execute({ query: 'globalprotect', topK: 3 }, { agent: makeAgent('g') })
+      assert.equal(vRes.staled[0].id, globalRule.id)
+      assert.equal(vRes.staled[0].persisted, false)
+    } finally {
+      await ctxGlobal.dispose()
+    }
+    const checkG = new StewardStore(dbPath)
+    assert.equal(checkG.getEntry(globalRule.id)?.status, 'active')
+
+    // 8. CLI restore <id>: refuses stale+drifted without --force, succeeds after file matches original hash, refuses archived
+    checkG.setStatus(buriedAnchored.id, 'stale')
+    checkG.close()
+    const runCli = (...args) => JSON.parse(execFileSync(process.execPath, [CLI_PATH, '--db', dbPath, ...args], { encoding: 'utf8' }))
+    assert.throws(() => execFileSync(process.execPath, [CLI_PATH, '--db', dbPath, 'restore', archivedCol.id], { stdio: 'pipe' }))
+    assert.throws(() => execFileSync(process.execPath, [CLI_PATH, '--db', dbPath, 'restore', buriedAnchored.id, '--cwd', repo], { stdio: 'pipe' }))
+    // Revert file to original content -> restore succeeds without --force
+    fs.writeFileSync(codeFile, 'export const mode = "v1";\n')
+    const restored = runCli('restore', buriedAnchored.id, '--cwd', repo)
+    assert.equal(restored.status, 'active')
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }

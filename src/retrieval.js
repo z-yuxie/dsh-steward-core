@@ -238,8 +238,7 @@ export function recallMemories(store, query, options = {}) {
 
   if (workspaceRoot) {
     const hashCache = new Map();
-    const checkLimit = Math.min(scored.length, Math.max(limit * 4, 16));
-    for (let i = 0; i < checkLimit; i++) {
+    for (let i = 0; i < scored.length; i++) {
       const cand = scored[i];
       if (!cand.entry.codeAnchors.length) continue;
       const check = verifyEntryAnchors(cand.entry, workspaceRoot, hashCache);
@@ -371,7 +370,8 @@ export function formatTurnRecall(store, query, options = {}) {
 
 /**
  * Format verifier-approved recall briefs and body-less suspect pointers (zero dirty body text).
- * @param {Array<{ entry: import('./types.js').MemoryEntry, brief?: string, anchorStatus?: import('./types.js').AnchorStatus }>} entries
+ * Only entries explicitly marked `verified: true` receive the `verified` label.
+ * @param {Array<{ entry: import('./types.js').MemoryEntry, brief?: string, verified?: boolean, anchorStatus?: import('./types.js').AnchorStatus }>} entries
  * @param {{ maxChars?: number, suspectPointers?: import('./types.js').MemoryEntry[] }} [options]
  */
 export function formatVerifiedRecall(entries, { maxChars = 1800, suspectPointers = [] } = {}) {
@@ -393,7 +393,7 @@ export function formatVerifiedRecall(entries, { maxChars = 1800, suspectPointers
     if (!entry) continue;
     const labelParts = [entry.kind];
     if (entry.locked) labelParts.push('locked');
-    labelParts.push('verified');
+    if (item.verified === true) labelParts.push('verified');
     const safeTitle = escapeMemoryBoundary(String(entry.title ?? '').replace(/\s+/g, ' ').trim());
     const linePrefix = `- [${labelParts.join(',')}] ${safeTitle}: `;
     const budget = maxChars - len - 1 - suffix.length;

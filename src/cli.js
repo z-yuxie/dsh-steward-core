@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
-import { StewardStore, captureCodeAnchors, resolveWorkspaceScope } from './store.js'
+import { StewardStore, captureCodeAnchors, resolveWorkspaceScope, verifyEntryAnchors } from './store.js'
 import { recallMemories } from './retrieval.js'
 import { applyCurationPlan, buildCurationPacket, parseCurationPlan } from './memory-agents.js'
 import { stripAuthorBias } from './blind-review.js'
@@ -82,7 +82,7 @@ const USAGE = [
   'Usage: steward-core [--db <path>] <command> [options]',
   '  scope [--cwd <path>] | status | search <query> [--scope s | --cwd p] | import-skills <dir> [--scope s | --cwd p]',
   '  verify --cwd <path> [--apply] [--include-stale] | sleep [--cwd <path>]',
-  '  pending [--scope s | --cwd p] | approve <id> [--eval <json>] [--require-eval] [--force] | reject <id>',
+  '  pending [--scope s | --cwd p] | approve <id> [--eval <json>] [--require-eval] [--force] | reject <id> | restore <id> [--cwd <path>] [--force]',
   '  supersede <oldId> --title --content [--scope s | --cwd p] [--cited-files f1,f2] | add-digest [--scope s | --cwd p] --period --summary',
   '  curate-packet --cwd <path> [--mode candidates|consolidate] [--limit N] | apply-plan <plan.json> --cwd <path> [--allow-global]',
   '  review --goal [--diff-file|--git-diff] [--rubric] [--raw-file]',
@@ -211,6 +211,27 @@ export function main(argv) {
         if (!store.getEntry(id)) throw new Error(`Entry not found: ${id}`)
         const updated = store.setStatus(id, 'archived')
         printJson({ id, status: 'archived', updated })
+        return updated ? 0 : 1
+      }
+      case 'restore': {
+        const id = positional[1]
+        if (!id) throw new Error('restore requires an entry id')
+        const entry = store.getEntry(id)
+        if (!entry) throw new Error(`Entry not found: ${id}`)
+        if (entry.status !== 'stale') {
+          process.stderr.write(`Cannot restore entry with status '${entry.status}' (only 'stale')\n`)
+          return 1
+        }
+        const cwd = str(flags, 'cwd').trim()
+        if (entry.codeAnchors.length > 0 && cwd && !flags.force) {
+          const check = verifyEntryAnchors(entry, resolveWorkspaceScope(cwd).root)
+          if (check.status !== 'fresh') {
+            process.stderr.write(`Cannot restore entry while anchors are '${check.status}': ${JSON.stringify(check.drifted)}\n`)
+            return 1
+          }
+        }
+        const updated = store.setStatus(id, 'active')
+        printJson({ id, status: 'active', updated })
         return updated ? 0 : 1
       }
       case 'supersede': {

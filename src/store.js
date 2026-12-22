@@ -63,11 +63,18 @@ function findGitRoot(dirPath) {
  * @returns {{ scope: string, root: string }}
  */
 export function resolveWorkspaceScope(dirPath) {
-  let root = resolve(String(dirPath ?? process.cwd()));
+  let initial = resolve(String(dirPath ?? process.cwd()));
+  if (existsSync(initial)) {
+    try { initial = realpathSync(initial); } catch { /* fall back to lexical path */ }
+  }
+  let root = initial;
   try {
-    root = findGitRoot(root);
+    root = findGitRoot(initial);
   } catch {
-    root = resolve(String(dirPath ?? process.cwd()));
+    root = initial;
+  }
+  if (existsSync(root)) {
+    try { root = realpathSync(root); } catch { /* fall back to lexical path */ }
   }
   const slashes = root.replace(/\\/g, '/').replace(/\/+$/, '');
   const canonical = (process.platform === 'win32' || /^[A-Za-z]:\//.test(slashes))
@@ -800,6 +807,20 @@ export class StewardStore {
       const nextSha = contentSha256(`${String(newEntryInput.title ?? '').trim()}\n${String(newEntryInput.content ?? '').trim()}`);
       if (nextScope === old.scope && nextSha === old.sha256) {
         throw new Error('Cannot supersede entry with identical content');
+      }
+      const collision = /** @type {{ id: string, status: string, locked: number } | undefined} */ (
+        this._db().prepare('SELECT id, status, locked FROM entries WHERE scope=? AND sha256=?').get(nextScope, nextSha)
+      );
+      if (collision && collision.id !== oldId) {
+        if (Boolean(collision.locked)) {
+          throw new Error(`Cannot supersede into existing locked entry: ${collision.id}`);
+        }
+        if (collision.status === 'archived' || collision.status === 'superseded') {
+          throw new Error(`Cannot resurrect ${collision.status} entry via supersede: ${collision.id}`);
+        }
+        if (collision.status === 'active') {
+          throw new Error(`Replacement content duplicates existing active entry: ${collision.id}`);
+        }
       }
       this.setStatus(oldId, 'superseded');
       const { entry } = this.upsertEntry({ ...newEntryInput, scope: nextScope, status: 'active', supersedesId: oldId });
