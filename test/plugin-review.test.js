@@ -498,7 +498,7 @@ test('Host plugin entry: safe defaults, scope boundary, cross-family gating, pre
   try {
     assert.equal(ctx.getSections().has('steward-core:skeleton'), true)
     assert.equal(ctx.getContexts().has('steward-core:recall'), false)
-    assert.equal(ctx.getTools().size, 4)
+    assert.equal(ctx.getTools().size, 6)
     for (const tool of ctx.getTools().values()) assert.equal(tool.deferLoading, true)
 
     assert.equal(ctx.getSections().get('steward-core:skeleton').text({ agent: agentA }), '')
@@ -589,7 +589,9 @@ test('Host plugin entry: safe defaults, scope boundary, cross-family gating, pre
 
     await ctx.dispose()
     const order = ctx.getDisposeOrder()
-    assert.equal(order[0], 'tool:steward_blind_review')
+    assert.equal(order[0], 'tool:steward_curate')
+    assert.equal(order[1], 'tool:steward_verify_recall')
+    assert.equal(order[2], 'tool:steward_blind_review')
     assert.ok(order.includes('section:steward-core:skeleton'))
     assert.equal(ctx.getTools().size, 0)
     assert.equal(ctx.getSections().size, 0)

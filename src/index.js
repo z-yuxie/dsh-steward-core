@@ -11,7 +11,14 @@ import {
   verifyEntryAnchors,
 } from './store.js'
 import { MAX_PROPOSAL_CONTENT_CHARS, MAX_PROPOSAL_TITLE_CHARS } from './types.js'
-import { recallMemories, formatStableSkeleton, formatTurnRecall } from './retrieval.js'
+import { recallMemories, formatStableSkeleton, formatTurnRecall, formatVerifiedRecall } from './retrieval.js'
+import {
+  applyCurationPlan,
+  buildCurationPacket,
+  createMemorySubagentRunner,
+  runMemoryCurator,
+  runMemoryVerifier,
+} from './memory-agents.js'
 import {
   stripAuthorBias,
   runBlindReview,
@@ -24,6 +31,8 @@ export const inject = ['agents', 'systemPrompt', 'tools']
 
 const RECALL_SOURCE_KIND = 'steward-core:recall'
 const DEFAULT_REVIEWER_PRESET = 'steward-blind-reviewer'
+const DEFAULT_MEMORY_AGENT_PRESET = 'steward-memory-agent'
+const VERIFY_MODES = new Set(['off', 'on-drift', 'always'])
 
 export function resolveDefaultDbPath() {
   if (process.env.DSH_STEWARD_DB) return process.env.DSH_STEWARD_DB
@@ -45,28 +54,45 @@ function normalizeConfig(raw) {
     allowSameFamilyAdvisory: cfg.allowSameFamilyAdvisory === true,
     reviewFinders: clamp(cfg.reviewFinders, 1, 3, 1),
     reviewerPreset: str(cfg.reviewerPreset, DEFAULT_REVIEWER_PRESET),
+    memoryAgentPreset: str(cfg.memoryAgentPreset, DEFAULT_MEMORY_AGENT_PRESET),
+    memoryAgentModel: (typeof cfg.memoryAgentModel === 'string' && cfg.memoryAgentModel.trim())
+      ? cfg.memoryAgentModel.trim()
+      : (cfg.memoryAgentModel && typeof cfg.memoryAgentModel === 'object' ? cfg.memoryAgentModel : null),
+    verifyMode: VERIFY_MODES.has(String(cfg.verifyMode)) ? String(cfg.verifyMode) : 'on-drift',
+    verifyTimeoutMs: clamp(cfg.verifyTimeoutMs, 1000, 60_000, 15_000),
+    curateAutoApply: cfg.curateAutoApply === true,
     reviewerModels: Array.isArray(cfg.reviewerModels) ? cfg.reviewerModels : [],
     allowedModels: Array.isArray(cfg.allowedModels) ? cfg.allowedModels : [],
   }
 }
 
+/** @param {string | string[] | Set<string> | undefined} presets @returns {Set<string>} */
+function toPresetSet(presets) {
+  if (!presets) return new Set()
+  if (presets instanceof Set) return presets
+  if (Array.isArray(presets)) return new Set(presets.map((p) => String(p ?? '').trim()).filter(Boolean))
+  const s = String(presets).trim()
+  return s ? new Set([s]) : new Set()
+}
+
 /**
  * Resolve isolated workspace/session scope and canonical workspace root for an agent.
- * Returns `{ scope: null, workspaceRoot: null }` for blind-review subagents or unidentifiable callers.
+ * Returns `{ scope: null, workspaceRoot: null }` for internal subagents (reviewer / memory agent) or unidentifiable callers.
  * @param {any} ctx
  * @param {any} agent
- * @param {Set<string>} blindReviewSessions
- * @param {string} [reviewerPreset]
+ * @param {Set<string>} internalSessions
+ * @param {string | string[] | Set<string>} [internalPresets]
  * @returns {{ scope: string | null, workspaceRoot: string | null }}
  */
-export function resolveAgentContext(ctx, agent, blindReviewSessions, reviewerPreset = DEFAULT_REVIEWER_PRESET) {
+export function resolveAgentContext(ctx, agent, internalSessions, internalPresets = DEFAULT_REVIEWER_PRESET) {
   const agentId = typeof agent?.id === 'string' ? agent.id.trim() : ''
-  if (agentId && blindReviewSessions?.has(agentId)) return { scope: null, workspaceRoot: null }
-  if (reviewerPreset) {
+  if (agentId && internalSessions?.has(agentId)) return { scope: null, workspaceRoot: null }
+  const presetSet = toPresetSet(internalPresets)
+  if (presetSet.size > 0) {
     const directPreset = agent?.agentPreset ?? agent?.preset
-    if (directPreset === reviewerPreset) return { scope: null, workspaceRoot: null }
+    if (typeof directPreset === 'string' && presetSet.has(directPreset)) return { scope: null, workspaceRoot: null }
     const sessionPreset = agent?.session ? ctx?.get?.('agentPresets')?.presetForSession?.(agent.session) : null
-    if (sessionPreset === reviewerPreset) return { scope: null, workspaceRoot: null }
+    if (typeof sessionPreset === 'string' && presetSet.has(sessionPreset)) return { scope: null, workspaceRoot: null }
   }
   const wd = ctx?.get?.('workingDirectory')
   const cwdRaw = agent?.session
@@ -83,15 +109,30 @@ export function resolveAgentContext(ctx, agent, blindReviewSessions, reviewerPre
 
 /**
  * Resolve isolated workspace/session scope for an agent.
- * Returns `null` for blind-review subagents or unidentifiable callers (never falls back to `'global'`).
+ * Returns `null` for internal subagents or unidentifiable callers (never falls back to `'global'`).
  * @param {any} ctx
  * @param {any} agent
- * @param {Set<string>} blindReviewSessions
- * @param {string} [reviewerPreset]
+ * @param {Set<string>} internalSessions
+ * @param {string | string[] | Set<string>} [internalPresets]
  * @returns {string | null}
  */
-export function resolveAgentScope(ctx, agent, blindReviewSessions, reviewerPreset = DEFAULT_REVIEWER_PRESET) {
-  return resolveAgentContext(ctx, agent, blindReviewSessions, reviewerPreset).scope
+export function resolveAgentScope(ctx, agent, internalSessions, internalPresets = DEFAULT_REVIEWER_PRESET) {
+  return resolveAgentContext(ctx, agent, internalSessions, internalPresets).scope
+}
+
+/** @param {ReturnType<typeof normalizeConfig>} config */
+function resolveMemoryAgentModel(config) {
+  const allowSet = new Set(config.allowedModels.map((m) => modelParts(m).key).filter(Boolean))
+  if (!config.memoryAgentModel) {
+    return { ok: true, modelHint: null }
+  }
+  if (allowSet.size > 0) {
+    const p = modelParts(config.memoryAgentModel)
+    if (!allowSet.has(p.key) && !allowSet.has(p.model.toLowerCase())) {
+      return { ok: false, modelHint: null, reason: 'memoryAgentModel is not in allowedModels' }
+    }
+  }
+  return { ok: true, modelHint: config.memoryAgentModel }
 }
 
 /**
@@ -200,7 +241,8 @@ export function apply(ctx, rawConfig = {}) {
     yield () => safeDispose(ctx, 'store.close', () => store.close())
 
     /** @type {Set<string>} */
-    const blindReviewSessions = new Set()
+    const internalSubagentSessions = new Set()
+    const internalPresets = new Set([config.reviewerPreset, config.memoryAgentPreset].filter(Boolean))
 
     const disposeSection = ctx.systemPrompt.section({
       name: 'steward-core:skeleton',
@@ -208,7 +250,7 @@ export function apply(ctx, rawConfig = {}) {
       interpolate: false,
       text: (context) => {
         try {
-          const scope = resolveAgentScope(ctx, context?.agent, blindReviewSessions, config.reviewerPreset)
+          const scope = resolveAgentScope(ctx, context?.agent, internalSubagentSessions, internalPresets)
           if (!scope) return ''
           return formatStableSkeleton(store, allowedScopesFor(scope, config), config.skeletonMaxTokens)
         } catch (err) {
@@ -219,7 +261,7 @@ export function apply(ctx, rawConfig = {}) {
     })
     yield () => safeDispose(ctx, 'systemPrompt.section', disposeSection)
 
-    // Stateless single-turn recall: no WeakMap cache, no forged runtime-context, zero stickiness.
+    // Stateless single-turn recall with optional JIT read-only memory-verifier subagent.
     const disposePreStep = ctx.on('agent/pre-step', async (payload, next) => {
       const pMsgs = Array.isArray(payload?.messages) ? payload.messages : []
       const query = latestHumanUserQuery(pMsgs)
@@ -228,29 +270,128 @@ export function apply(ctx, rawConfig = {}) {
         return decision
       }
       try {
-        const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, payload?.agent, blindReviewSessions, config.reviewerPreset)
+        const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, payload?.agent, internalSubagentSessions, internalPresets)
         if (!callerScope) return decision
         const dMsgs = Array.isArray(decision.messages) ? decision.messages : []
         if (dMsgs.some((m) => m?.source?.kind === RECALL_SOURCE_KIND)) return decision
 
-        const recalled = formatTurnRecall(store, query, {
+        const recalledRaw = recallMemories(store, query, {
           scope: callerScope,
           scopes: allowedScopesFor(callerScope, config),
           topK: config.recallTopK,
-          maxChars: config.recallMaxChars,
           recordHits: false,
           workspaceRoot,
-          persistStaleOnDrift: true,
+          persistStaleOnDrift: false,
         })
-        if (!recalled.text) return decision
+        if (!recalledRaw.results.length) return decision
 
-        const freshIds = recalled.items.filter((r) => r.anchorStatus !== 'drifted').map((r) => r.entry.id)
-        if (freshIds.length) store.recordHit(freshIds)
+        const subagents = ctx.get?.('subagents')
+        const agentPresets = ctx.get?.('agentPresets')
+        const modelCheck = resolveMemoryAgentModel(config)
+        const needsVerify = config.verifyMode === 'off'
+          ? []
+          : recalledRaw.results.filter((r) => (config.verifyMode === 'always'
+            ? (r.entry.scope === callerScope || r.entry.codeAnchors.length > 0 || r.anchorStatus === 'drifted')
+            : r.anchorStatus === 'drifted'))
+        const canRunVerifier = Boolean(
+          needsVerify.length > 0
+          && subagents
+          && typeof subagents.startActivation === 'function'
+          && payload?.agent
+          && config.memoryAgentPreset
+          && modelCheck.ok
+          && (await isPresetRegistered(agentPresets, config.memoryAgentPreset)),
+        )
+
+        let recallText = ''
+        let hitIds = []
+        if (!canRunVerifier) {
+          if (needsVerify.length > 0 && !modelCheck.ok) {
+            ctx.logger?.warn?.(`[steward-core] memory verifier skipped: ${modelCheck.reason}`)
+          }
+          // Deterministic v0.2.2 fallback when subagents service/preset is unavailable or verifyMode='off'
+          for (const r of recalledRaw.results) {
+            if (r.anchorStatus === 'drifted' && r.entry.status === 'active' && !r.entry.locked) {
+              store.setStatus(r.entry.id, 'stale')
+            }
+          }
+          const formatted = formatTurnRecall(store, query, {
+            scope: callerScope,
+            scopes: allowedScopesFor(callerScope, config),
+            topK: config.recallTopK,
+            maxChars: config.recallMaxChars,
+            recordHits: false,
+            workspaceRoot,
+            persistStaleOnDrift: false,
+            includeStale: true,
+          })
+          // Filter to entries that were active before this turn (keep freshly-drifted warning for turn 1)
+          const allowedSet = new Set(recalledRaw.results.map((r) => r.entry.id))
+          const validItems = formatted.items.filter((r) => allowedSet.has(r.entry.id))
+          if (validItems.length === formatted.items.length) {
+            recallText = formatted.text
+            hitIds = validItems.filter((r) => r.anchorStatus !== 'drifted').map((r) => r.entry.id)
+          } else {
+            const rebuilt = formatTurnRecall(store, query, {
+              scope: callerScope,
+              scopes: allowedScopesFor(callerScope, config),
+              topK: config.recallTopK,
+              maxChars: config.recallMaxChars,
+              recordHits: false,
+              workspaceRoot,
+              persistStaleOnDrift: false,
+              includeStale: false,
+            })
+            recallText = rebuilt.text
+            hitIds = rebuilt.items.filter((r) => r.anchorStatus !== 'drifted').map((r) => r.entry.id)
+          }
+        } else {
+          const verifyIds = new Set(needsVerify.map((r) => r.entry.id))
+          const runner = createMemorySubagentRunner(subagents, payload.agent, {
+            provider: 'spawn',
+            agentPreset: config.memoryAgentPreset,
+            signal: payload.signal,
+            modelHint: modelCheck.modelHint,
+            timeoutMs: config.verifyTimeoutMs,
+            onActivationStart: (childId) => internalSubagentSessions.add(childId),
+            onActivationEnd: (childId) => internalSubagentSessions.delete(childId),
+          })
+          const vRes = await runMemoryVerifier(query, needsVerify, runner, { workspaceRoot })
+          for (const s of vRes.staled) {
+            if (s.result.entry.status === 'active' && !s.result.entry.locked) store.setStatus(s.result.entry.id, 'stale')
+          }
+          /** @type {import('./types.js').MemoryEntry[]} */ const suspectPointers = []
+          for (const o of vRes.omitted) {
+            if (o.anchorStatus === 'drifted') {
+              if (o.entry.status === 'active' && !o.entry.locked) store.setStatus(o.entry.id, 'stale')
+              suspectPointers.push(o.entry)
+            }
+          }
+          const keptById = new Map(vRes.kept.map((k) => [k.result.entry.id, k]))
+          /** @type {Array<{ entry: import('./types.js').MemoryEntry, brief?: string }>} */
+          const finalItems = []
+          for (const r of recalledRaw.results) {
+            if (!verifyIds.has(r.entry.id)) finalItems.push({ entry: r.entry })
+            else {
+              const k = keptById.get(r.entry.id)
+              if (k) finalItems.push({ entry: r.entry, brief: k.brief })
+            }
+          }
+          const formatted = formatVerifiedRecall(finalItems, {
+            maxChars: config.recallMaxChars,
+            suspectPointers,
+          })
+          recallText = formatted.text
+          hitIds = formatted.items.map((e) => e.id)
+        }
+
+        if (!recallText) return decision
+        if (hitIds.length) store.recordHit(hitIds)
         const recallMsg = {
           id: randomUUID(),
           role: 'user',
           source: { kind: RECALL_SOURCE_KIND, form: 'recall' },
-          content: [{ type: 'text', text: recalled.text }],
+          content: [{ type: 'text', text: recallText }],
         }
         const lastClaimedIdx = dMsgs.findLastIndex((m) => pMsgs.includes(m))
         const messages = lastClaimedIdx >= 0
@@ -280,7 +421,7 @@ export function apply(ctx, rawConfig = {}) {
         },
         output: { schema: { type: 'object' }, render: renderJson },
         async execute(args, exec) {
-          const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, exec?.agent, blindReviewSessions, config.reviewerPreset)
+          const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, exec?.agent, internalSubagentSessions, internalPresets)
           if (!callerScope) {
             return { results: [], degradedLevel: 'none', tagEnergies: 0, denied: true, reason: 'unable to resolve caller scope' }
           }
@@ -312,7 +453,7 @@ export function apply(ctx, rawConfig = {}) {
         },
         output: { schema: { type: 'object' }, render: renderJson },
         async execute(args, exec) {
-          const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, exec?.agent, blindReviewSessions, config.reviewerPreset)
+          const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, exec?.agent, internalSubagentSessions, internalPresets)
           if (!callerScope) {
             return { found: false, entry: null, denied: true, reason: 'unable to resolve caller scope' }
           }
@@ -348,7 +489,7 @@ export function apply(ctx, rawConfig = {}) {
           if (args?.status !== undefined && args.status !== 'candidate') {
             throw new Error(`steward_propose only accepts status 'candidate' (received '${String(args.status)}')`)
           }
-          const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, exec?.agent, blindReviewSessions, config.reviewerPreset)
+          const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, exec?.agent, internalSubagentSessions, internalPresets)
           if (!callerScope) {
             return { entry: null, deduplicated: false, denied: true, reason: 'unable to resolve caller scope' }
           }
@@ -490,8 +631,8 @@ export function apply(ctx, rawConfig = {}) {
             agentPreset: config.reviewerPreset,
             signal: exec.signal,
             reviewerModels: chosenModels,
-            onActivationStart: (childId) => blindReviewSessions.add(childId),
-            onActivationEnd: (childId) => blindReviewSessions.delete(childId),
+            onActivationStart: (childId) => internalSubagentSessions.add(childId),
+            onActivationEnd: (childId) => internalSubagentSessions.delete(childId),
           })
           const result = await runBlindReview(packet, runner, {
             finders: args?.finders ?? config.reviewFinders,
@@ -505,6 +646,173 @@ export function apply(ctx, rawConfig = {}) {
             advisoryOnly,
             parentFamily,
           }
+        },
+      },
+      {
+        name: 'steward_verify_recall',
+        deferLoading: true,
+        description: 'Run deterministic recall followed by the stateless read-only memory-verifier subagent to filter stale entries and return verified briefs (never leaks unverified drifted body text).',
+        parameters: {
+          type: 'object', additionalProperties: false, required: ['query'],
+          properties: {
+            query: { type: 'string' },
+            scope: { type: 'string' },
+            topK: { type: 'integer' },
+            includeStale: { type: 'boolean' },
+          },
+        },
+        output: { schema: { type: 'object' }, render: renderJson },
+        async execute(args, exec) {
+          const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, exec?.agent, internalSubagentSessions, internalPresets)
+          if (!callerScope) {
+            return { mode: 'denied', verifierStatus: 'error', verified: [], staled: [], dropped: [], suspectPointers: [], text: '', reason: 'unable to resolve caller scope' }
+          }
+          const allowed = allowedScopesFor(callerScope, config)
+          const requestedScope = typeof args?.scope === 'string' && args.scope.trim() ? args.scope.trim() : ''
+          if (requestedScope && !allowed.includes(requestedScope)) {
+            return { mode: 'denied', verifierStatus: 'error', verified: [], staled: [], dropped: [], suspectPointers: [], text: '', reason: 'cross-scope access denied' }
+          }
+          const query = String(args.query)
+          const topK = Number.isFinite(Number(args?.topK)) ? Math.max(1, Math.min(10, Math.trunc(Number(args.topK)))) : config.recallTopK
+          const recalled = recallMemories(store, query, {
+            scope: requestedScope || callerScope,
+            scopes: requestedScope ? [requestedScope] : allowed,
+            topK,
+            includeStale: Boolean(args.includeStale),
+            recordHits: false,
+            workspaceRoot,
+            persistStaleOnDrift: false,
+          })
+          if (!recalled.results.length) {
+            return { mode: 'empty', verifierStatus: 'ok', verified: [], staled: [], dropped: [], suspectPointers: [], text: '' }
+          }
+          const subagents = ctx.get?.('subagents')
+          const agentPresets = ctx.get?.('agentPresets')
+          const modelCheck = resolveMemoryAgentModel(config)
+          if (!subagents || typeof subagents.startActivation !== 'function' || !exec?.agent) {
+            const fallback = formatTurnRecall(store, query, {
+              scope: requestedScope || callerScope,
+              scopes: requestedScope ? [requestedScope] : allowed,
+              topK,
+              maxChars: config.recallMaxChars,
+              includeStale: Boolean(args.includeStale),
+              recordHits: false,
+              workspaceRoot,
+              persistStaleOnDrift: false,
+            })
+            return {
+              mode: 'deterministic_fallback',
+              verifierStatus: 'unavailable',
+              verified: fallback.items.filter((r) => r.anchorStatus !== 'drifted').map((r) => ({ entry: toJsonEntry(r.entry), anchorStatus: r.anchorStatus })),
+              staled: [],
+              dropped: [],
+              suspectPointers: fallback.items.filter((r) => r.anchorStatus === 'drifted').map((r) => ({ id: r.entry.id, title: r.entry.title, driftedAnchors: r.driftedAnchors })),
+              text: fallback.text,
+            }
+          }
+          if (!config.memoryAgentPreset || !(await isPresetRegistered(agentPresets, config.memoryAgentPreset))) {
+            return { mode: 'error', verifierStatus: 'error', verified: [], staled: [], dropped: [], suspectPointers: [], text: '', reason: 'memoryAgentPreset not registered', memoryAgentPreset: config.memoryAgentPreset }
+          }
+          if (!modelCheck.ok) {
+            return { mode: 'error', verifierStatus: 'error', verified: [], staled: [], dropped: [], suspectPointers: [], text: '', reason: modelCheck.reason }
+          }
+          const runner = createMemorySubagentRunner(subagents, exec.agent, {
+            provider: 'spawn',
+            agentPreset: config.memoryAgentPreset,
+            signal: exec.signal,
+            modelHint: modelCheck.modelHint,
+            timeoutMs: config.verifyTimeoutMs,
+            onActivationStart: (childId) => internalSubagentSessions.add(childId),
+            onActivationEnd: (childId) => internalSubagentSessions.delete(childId),
+          })
+          const vRes = await runMemoryVerifier(query, recalled.results, runner, { workspaceRoot })
+          for (const s of vRes.staled) {
+            if (s.result.entry.status === 'active' && !s.result.entry.locked) store.setStatus(s.result.entry.id, 'stale')
+          }
+          const suspectPointers = []
+          for (const o of vRes.omitted) {
+            if (o.anchorStatus === 'drifted') {
+              if (o.entry.status === 'active' && !o.entry.locked) store.setStatus(o.entry.id, 'stale')
+              suspectPointers.push(o.entry)
+            }
+          }
+          const formatted = formatVerifiedRecall(
+            vRes.kept.map((k) => ({ entry: k.result.entry, brief: k.brief })),
+            { maxChars: config.recallMaxChars, suspectPointers },
+          )
+          if (formatted.items.length) store.recordHit(formatted.items.map((e) => e.id))
+          return {
+            mode: 'verified',
+            verifierStatus: vRes.status,
+            ...(vRes.error ? { error: vRes.error } : {}),
+            verified: vRes.kept.map((k) => ({ entry: toJsonEntry(k.result.entry), brief: k.brief, reason: k.reason })),
+            staled: vRes.staled.map((s) => ({ id: s.result.entry.id, title: s.result.entry.title, reason: s.reason })),
+            dropped: vRes.dropped.map((d) => ({ id: d.result.entry.id, title: d.result.entry.title, reason: d.reason })),
+            suspectPointers: suspectPointers.map((e) => ({ id: e.id, title: e.title })),
+            text: formatted.text,
+          }
+        },
+      },
+      {
+        name: 'steward_curate',
+        deferLoading: true,
+        description: 'Run the stateless read-only memory-curator subagent to review workspace candidates or consolidate active/stale entries. Produces a validated plan; applies DB changes ONLY when host config curateAutoApply is true and apply=true.',
+        parameters: {
+          type: 'object', additionalProperties: false,
+          properties: {
+            mode: { type: 'string', enum: ['candidates', 'consolidate'] },
+            limit: { type: 'integer' },
+            apply: { type: 'boolean' },
+          },
+        },
+        output: { schema: { type: 'object' }, render: renderJson },
+        async execute(args, exec) {
+          const { scope: callerScope, workspaceRoot } = resolveAgentContext(ctx, exec?.agent, internalSubagentSessions, internalPresets)
+          if (!callerScope || callerScope === 'global') {
+            return { mode: 'denied', status: 'error', actions: [], applied: [], skipped: [], reason: 'curate requires a workspace/session scope (global denied)' }
+          }
+          const mode = args?.mode === 'consolidate' ? 'consolidate' : 'candidates'
+          const limit = Number.isFinite(Number(args?.limit)) ? Math.max(1, Math.min(50, Math.trunc(Number(args.limit)))) : 20
+          const packet = buildCurationPacket(store, callerScope, { mode, limit, workspaceRoot })
+          const subagents = ctx.get?.('subagents')
+          const agentPresets = ctx.get?.('agentPresets')
+          const modelCheck = resolveMemoryAgentModel(config)
+          if (!subagents || typeof subagents.startActivation !== 'function' || !exec?.agent) {
+            return { mode: 'packet_only', status: 'unavailable', packet, applied: [], skipped: [] }
+          }
+          if (!config.memoryAgentPreset || !(await isPresetRegistered(agentPresets, config.memoryAgentPreset))) {
+            return { mode: 'error', status: 'error', actions: [], applied: [], skipped: [], reason: 'memoryAgentPreset not registered', memoryAgentPreset: config.memoryAgentPreset }
+          }
+          if (!modelCheck.ok) {
+            return { mode: 'error', status: 'error', actions: [], applied: [], skipped: [], reason: modelCheck.reason }
+          }
+          const runner = createMemorySubagentRunner(subagents, exec.agent, {
+            provider: 'spawn',
+            agentPreset: config.memoryAgentPreset,
+            signal: exec.signal,
+            modelHint: modelCheck.modelHint,
+            timeoutMs: config.verifyTimeoutMs,
+            onActivationStart: (childId) => internalSubagentSessions.add(childId),
+            onActivationEnd: (childId) => internalSubagentSessions.delete(childId),
+          })
+          const plan = await runMemoryCurator(packet, runner)
+          if (plan.status !== 'ok') {
+            return { ...plan, applied: [], skipped: [], advisoryOnly: true }
+          }
+          if (args?.apply === true && !config.curateAutoApply) {
+            return {
+              ...plan,
+              advisoryOnly: true,
+              applied: [],
+              skipped: [],
+              reason: 'host config curateAutoApply is false; plan returned without mutating database',
+            }
+          }
+          if (args?.apply === true && config.curateAutoApply) {
+            const res = applyCurationPlan(store, plan, { scope: callerScope, workspaceRoot, allowGlobal: false })
+            return { ...plan, advisoryOnly: false, ...res }
+          }
+          return { ...plan, advisoryOnly: true, applied: [], skipped: [] }
         },
       },
     ]

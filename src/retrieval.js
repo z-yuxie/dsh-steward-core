@@ -368,3 +368,60 @@ export function formatTurnRecall(store, query, options = {}) {
   }
   return items.length ? { text: `${lines.join('\n')}${suffix}`, items } : { text: '', items: [] };
 }
+
+/**
+ * Format verifier-approved recall briefs and body-less suspect pointers (zero dirty body text).
+ * @param {Array<{ entry: import('./types.js').MemoryEntry, brief?: string, anchorStatus?: import('./types.js').AnchorStatus }>} entries
+ * @param {{ maxChars?: number, suspectPointers?: import('./types.js').MemoryEntry[] }} [options]
+ */
+export function formatVerifiedRecall(entries, { maxChars = 1800, suspectPointers = [] } = {}) {
+  const header = '[Steward Recall]';
+  const prefixLines = [MEMORY_OPEN_TAG, MEMORY_TRUST_NOTICE, header];
+  const prefix = prefixLines.join('\n');
+  const suffix = `\n${MEMORY_CLOSE_TAG}`;
+  const list = Array.isArray(entries) ? entries : [];
+  const suspects = Array.isArray(suspectPointers) ? suspectPointers : [];
+  if ((!list.length && !suspects.length) || maxChars < prefix.length + suffix.length) {
+    return { text: '', items: [] };
+  }
+  const lines = [...prefixLines];
+  /** @type {import('./types.js').MemoryEntry[]} */ const items = [];
+  let len = prefix.length;
+
+  for (const item of list) {
+    const entry = item.entry;
+    if (!entry) continue;
+    const labelParts = [entry.kind];
+    if (entry.locked) labelParts.push('locked');
+    labelParts.push('verified');
+    const safeTitle = escapeMemoryBoundary(String(entry.title ?? '').replace(/\s+/g, ' ').trim());
+    const linePrefix = `- [${labelParts.join(',')}] ${safeTitle}: `;
+    const budget = maxChars - len - 1 - suffix.length;
+    if (budget <= linePrefix.length + 10) break;
+    const sourceText = (typeof item.brief === 'string' && item.brief.trim()) ? item.brief : entry.content;
+    const raw = escapeMemoryBoundary(String(sourceText ?? '').replace(/\s+/g, ' ').trim());
+    const sMax = Math.min(280, Math.max(0, budget - linePrefix.length));
+    let snippet = raw.length > sMax ? `${raw.slice(0, Math.max(0, sMax - 3))}...` : raw;
+    snippet = escapeMemoryBoundary(snippet);
+    if (linePrefix.length + snippet.length > budget) {
+      snippet = snippet.slice(0, Math.max(0, budget - linePrefix.length));
+    }
+    const line = `${linePrefix}${snippet}`;
+    lines.push(line);
+    items.push(entry);
+    len += 1 + line.length;
+  }
+
+  for (const sEntry of suspects) {
+    if (!sEntry) continue;
+    const safeId = escapeMemoryBoundary(String(sEntry.id ?? '').replace(/\s+/g, ' ').trim());
+    const safeTitle = escapeMemoryBoundary(String(sEntry.title ?? '').replace(/\s+/g, ' ').trim());
+    const line = `- [SUSPECT id=${safeId}] ${safeTitle} (cited code changed; verify via steward_load before trusting)`;
+    const budget = maxChars - len - 1 - suffix.length;
+    if (line.length > budget) break;
+    lines.push(line);
+    len += 1 + line.length;
+  }
+
+  return lines.length > prefixLines.length ? { text: `${lines.join('\n')}${suffix}`, items } : { text: '', items: [] };
+}

@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { StewardStore, captureCodeAnchors, resolveWorkspaceScope } from './store.js'
 import { recallMemories } from './retrieval.js'
+import { applyCurationPlan, buildCurationPacket, parseCurationPlan } from './memory-agents.js'
 import { stripAuthorBias } from './blind-review.js'
 
 const defaultDbPath = () =>
@@ -83,6 +84,7 @@ const USAGE = [
   '  verify --cwd <path> [--apply] [--include-stale] | sleep [--cwd <path>]',
   '  pending [--scope s | --cwd p] | approve <id> [--eval <json>] [--require-eval] [--force] | reject <id>',
   '  supersede <oldId> --title --content [--scope s | --cwd p] [--cited-files f1,f2] | add-digest [--scope s | --cwd p] --period --summary',
+  '  curate-packet --cwd <path> [--mode candidates|consolidate] [--limit N] | apply-plan <plan.json> --cwd <path> [--allow-global]',
   '  review --goal [--diff-file|--git-diff] [--rubric] [--raw-file]',
 ].join('\n')
 
@@ -243,6 +245,34 @@ export function main(argv) {
         const [period, summary] = [str(flags, 'period'), str(flags, 'summary')]
         if (!period || !summary) throw new Error('add-digest requires --period and --summary')
         printJson(store.addDigest({ scope: resolveCliScope(flags, 'global'), period, summary }))
+        return 0
+      }
+      case 'curate-packet': {
+        const cwd = str(flags, 'cwd').trim()
+        if (!cwd) throw new Error('curate-packet requires --cwd <path>')
+        const { scope, root } = resolveWorkspaceScope(cwd)
+        const mode = str(flags, 'mode', 'candidates') === 'consolidate' ? 'consolidate' : 'candidates'
+        const limit = Math.max(1, Math.min(50, Math.trunc(num(flags, 'limit', 20))))
+        printJson(buildCurationPacket(store, scope, { mode, limit, workspaceRoot: root }))
+        return 0
+      }
+      case 'apply-plan': {
+        const planFile = positional[1]
+        const cwd = str(flags, 'cwd').trim()
+        if (!planFile) throw new Error('apply-plan requires <plan.json>')
+        if (!cwd) throw new Error('apply-plan requires --cwd <path>')
+        const rawPlan = JSON.parse(fs.readFileSync(planFile, 'utf8'))
+        const { scope, root } = resolveWorkspaceScope(cwd)
+        const mode = rawPlan?.mode === 'consolidate' ? 'consolidate' : 'candidates'
+        const packet = buildCurationPacket(store, scope, { mode, limit: 50, workspaceRoot: root })
+        const validated = parseCurationPlan(rawPlan, packet)
+        if (!validated.ok) {
+          process.stderr.write(`${validated.error}\n`)
+          return 1
+        }
+        const allowGlobal = Boolean(flags['allow-global'])
+        const res = applyCurationPlan(store, { mode, actions: validated.actions }, { scope, workspaceRoot: root, allowGlobal })
+        printJson({ scope, mode, rejectedActions: validated.rejectedActions, ...res })
         return 0
       }
       default:
