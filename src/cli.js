@@ -6,10 +6,12 @@ import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
 import { parseArgs as nodeParseArgs } from 'node:util'
-import { StewardStore, captureCodeAnchors, resolveWorkspaceScope, verifyEntryAnchors } from './store.js'
+import { StewardStore, captureCodeAnchors, redactSecrets, resolveWorkspaceScope, verifyEntryAnchors } from './store.js'
 import { recallMemories } from './retrieval.js'
 import { applyCurationPlan, buildCurationPacket, parseCurationPlan } from './memory-agents.js'
 import { stripAuthorBias } from './blind-review.js'
+
+const BOUNDARY_TAG_RE = /<\/?\s*(?:steward-memory|untrusted-conversation-slice)\b[^>]*>/i
 
 const defaultDbPath = () =>
   process.env.DSH_STEWARD_DB || path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'steward', 'memory.db')
@@ -21,6 +23,7 @@ const CLI_OPTIONS = {
   force: { type: /** @type {const} */ ('boolean'), default: false },
   'require-eval': { type: /** @type {const} */ ('boolean'), default: false },
   'allow-global': { type: /** @type {const} */ ('boolean'), default: false },
+  'promote-trust': { type: /** @type {const} */ ('boolean'), default: false },
   'git-diff': { type: /** @type {const} */ ('boolean'), default: false },
   db: { type: /** @type {const} */ ('string') },
   cwd: { type: /** @type {const} */ ('string') },
@@ -52,7 +55,7 @@ function parseArgs(argv) {
     args: argv,
     options: CLI_OPTIONS,
     allowPositionals: true,
-    strict: false,
+    strict: true,
   })
   return { flags: /** @type {Record<string, string | boolean | undefined>} */ (values), positional: positionals }
 }
@@ -85,7 +88,8 @@ function checkEvalGate(evalPath, entry, requireEval) {
     return { ok: false, reason: `Eval gate rejected: sha256 mismatch (${String(raw.sha256)} !== ${entry.sha256})` }
   }
   if (raw.passed === false) return { ok: false, reason: 'Eval gate rejected: passed is false' }
-  const hasScores = typeof raw.candidateScore === 'number' && typeof raw.baselineScore === 'number'
+  const hasScores = typeof raw.candidateScore === 'number' && Number.isFinite(raw.candidateScore)
+    && typeof raw.baselineScore === 'number' && Number.isFinite(raw.baselineScore)
   if (hasScores && raw.candidateScore < raw.baselineScore) {
     return { ok: false, reason: `Eval gate rejected: candidateScore (${raw.candidateScore}) < baselineScore (${raw.baselineScore})` }
   }
@@ -214,9 +218,11 @@ export function main(argv) {
           process.stderr.write(`Cannot resurrect ${entry.status} entry: ${id}\n`)
           return 1
         }
-        const canApprove = entry.status === 'candidate' || (entry.status === 'disputed' && Boolean(flags.force))
+        const canApprove = entry.status === 'candidate'
+          || (entry.status === 'active' && entry.trustLevel === 'auto')
+          || (entry.status === 'disputed' && Boolean(flags.force))
         if (!canApprove) {
-          process.stderr.write(`Cannot approve entry with status '${entry.status}' (only 'candidate', or 'disputed' with --force)\n`)
+          process.stderr.write(`Cannot approve entry with status '${entry.status}' (only 'candidate', active auto-extracted entries, or 'disputed' with --force)\n`)
           return 1
         }
         const evalFile = str(flags, 'eval')
@@ -229,8 +235,24 @@ export function main(argv) {
           const gate = checkEvalGate(evalFile, entry, requireEval)
           if (!gate.ok) { process.stderr.write(`${gate.reason}\n`); return 1 }
         }
-        const updated = store.setStatus(id, 'active')
-        printJson({ id, status: 'active', updated })
+        const approveCwd = str(flags, 'cwd').trim()
+        if (entry.codeAnchors.length > 0 && !flags.force) {
+          if (!approveCwd) {
+            process.stderr.write('Cannot approve anchored entry without --cwd <path> (or --force)\n')
+            return 1
+          }
+          const check = verifyEntryAnchors(entry, resolveWorkspaceScope(approveCwd).root)
+          if (check.status !== 'fresh') {
+            process.stderr.write(`Cannot approve entry while anchors are '${check.status}': ${JSON.stringify(check.drifted)}\n`)
+            return 1
+          }
+        }
+        const updated = store._tx(() => {
+          const sOk = store.setStatus(id, 'active')
+          const tOk = store.setTrustLevel(id, 'human')
+          return sOk || tOk
+        })
+        printJson({ id, status: 'active', trustLevel: 'human', updated })
         return updated ? 0 : 1
       }
       case 'reject': {
@@ -281,8 +303,37 @@ export function main(argv) {
         if (!oldId || !title || !content) throw new Error('supersede requires <oldId> --title "..." --content "..."')
         const oldEntry = store.getEntry(oldId)
         if (!oldEntry) throw new Error(`Entry not found: ${oldId}`)
-        const targetScope = resolveCliScope(flags, oldEntry.scope)
+        if ((oldEntry.status === 'candidate' || oldEntry.status === 'disputed') && !flags.force) {
+          process.stderr.write(`Cannot supersede '${oldEntry.status}' entry without --force (use approve for candidates)\n`)
+          return 1
+        }
         const citedList = splitList(str(flags, 'cited-files'))
+        if (oldEntry.status === 'stale' && citedList.length === 0 && !flags.force) {
+          process.stderr.write("Cannot supersede 'stale' entry without --cited-files (or --force)\n")
+          return 1
+        }
+        const targetScope = resolveCliScope(flags, oldEntry.scope)
+        if (targetScope.toLowerCase() === 'global' && oldEntry.scope !== 'global' && !flags['allow-global']) {
+          process.stderr.write('Superseding into global scope requires --allow-global\n')
+          return 1
+        }
+        const nextTags = flags.tags !== undefined ? splitList(str(flags, 'tags')) : oldEntry.tags
+        if (
+          redactSecrets(title) !== title
+          || redactSecrets(content) !== content
+          || nextTags.some((t) => redactSecrets(t) !== t)
+        ) {
+          process.stderr.write('Secret material detected in supersede payload; redact before proceeding\n')
+          return 1
+        }
+        if (BOUNDARY_TAG_RE.test(title) || BOUNDARY_TAG_RE.test(content) || nextTags.some((t) => BOUNDARY_TAG_RE.test(t))) {
+          process.stderr.write('Prompt boundary tag rejected in supersede payload\n')
+          return 1
+        }
+        if (oldEntry.codeAnchors.length > 0 && citedList.length === 0 && !flags.force) {
+          process.stderr.write('Superseding an anchored entry requires --cited-files (or --force to unanchor)\n')
+          return 1
+        }
         let anchorProps = {}
         if (citedList.length > 0) {
           const cwd = str(flags, 'cwd').trim()
@@ -304,7 +355,7 @@ export function main(argv) {
           scope: targetScope,
           title,
           content,
-          tags: splitList(str(flags, 'tags')),
+          tags: nextTags,
           ...anchorProps,
         }))
         return 0
@@ -343,6 +394,10 @@ export function main(argv) {
         }
         const ws = cwd ? resolveWorkspaceScope(cwd) : null
         const scope = explicitScope || ws?.scope || ''
+        if (typeof rawPlan?.scope === 'string' && rawPlan.scope.trim() && rawPlan.scope.trim() !== scope) {
+          process.stderr.write(`Plan scope '${rawPlan.scope}' does not match target scope '${scope}'\n`)
+          return 1
+        }
         // Build unbounded target/existing reference sets directly from store (no 30/50 packet cap)
         const allTargetEntries = modeRaw === 'candidates'
           ? store.listEntries({ status: 'candidate', scope, limit: 10_000 })
@@ -363,7 +418,8 @@ export function main(argv) {
           return 1
         }
         const allowGlobal = Boolean(flags['allow-global'])
-        const res = applyCurationPlan(store, { mode: modeRaw, actions: validated.actions }, { scope, workspaceRoot: ws?.root ?? null, allowGlobal })
+        const promoteTrust = Boolean(flags['promote-trust'])
+        const res = applyCurationPlan(store, { mode: modeRaw, actions: validated.actions }, { scope, workspaceRoot: ws?.root ?? null, allowGlobal, promoteTrust })
         printJson({ scope, mode: modeRaw, rejectedActions: validated.rejectedActions, ...res })
         return 0
       }

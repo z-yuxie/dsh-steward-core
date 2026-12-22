@@ -2,6 +2,9 @@
 import { randomUUID } from 'node:crypto'
 import { ENTRY_KINDS, MAX_PROPOSAL_CONTENT_CHARS, MAX_PROPOSAL_TITLE_CHARS } from './types.js'
 import { captureCodeAnchors, redactSecrets, resolveWorkspaceScope, verifyEntryAnchors } from './store.js'
+import { looksLikeCodeClaim } from './memory-extractor.js'
+
+const BOUNDARY_TAG_RE = /<\/?\s*(?:steward-memory|untrusted-conversation-slice)\b[^>]*>/i
 
 const MAX_VERIFY_QUERY_CHARS = 600
 export const MAX_VERIFY_CANDIDATES = 6
@@ -52,7 +55,7 @@ export const CURATOR_OUTPUT_SCHEMA = Object.freeze({
           targetId: { type: 'string' },
           title: { type: 'string' },
           content: { type: 'string' },
-          kind: { type: 'string', enum: ['fact', 'rule', 'skill', 'pitfall', 'event'] },
+          kind: { type: 'string', enum: ['fact', 'rule', 'skill', 'pitfall', 'preference', 'event'] },
           tags: { type: 'array', items: { type: 'string' } },
           citedFiles: { type: 'array', items: { type: 'string' } },
           reason: { type: 'string' },
@@ -634,9 +637,9 @@ export async function runMemoryCurator(packet, runner) {
  * Refuses `global` unless `allowGlobal: true`, never mutates `locked` entries, never resurrects `archived`/`superseded`.
  * @param {import('./store.js').StewardStore} store
  * @param {{ mode: 'candidates' | 'consolidate', actions: Array<Record<string, any>> }} plan
- * @param {{ scope: string, workspaceRoot?: string | null, allowGlobal?: boolean }} opts
+ * @param {{ scope: string, workspaceRoot?: string | null, allowGlobal?: boolean, promoteTrust?: boolean }} opts
  */
-export function applyCurationPlan(store, plan, { scope, workspaceRoot = null, allowGlobal = false }) {
+export function applyCurationPlan(store, plan, { scope, workspaceRoot = null, allowGlobal = false, promoteTrust = false }) {
   /** @type {Array<{ id: string, action: string, newEntryId?: string }>} */
   const applied = []
   /** @type {Array<{ id: string, action: string, reason: string }>} */
@@ -680,6 +683,7 @@ export function applyCurationPlan(store, plan, { scope, workspaceRoot = null, al
           continue
         }
         store.setStatus(id, 'active')
+        if (promoteTrust) store.setTrustLevel(id, 'human')
         applied.push({ id, action })
         continue
       }
@@ -709,11 +713,19 @@ export function applyCurationPlan(store, plan, { scope, workspaceRoot = null, al
           skipped.push({ id, action, reason: 'secret material detected in replacement' })
           continue
         }
+        if (BOUNDARY_TAG_RE.test(nextTitle) || BOUNDARY_TAG_RE.test(nextContent)) {
+          skipped.push({ id, action, reason: 'prompt boundary tag rejected in replacement' })
+          continue
+        }
 
         const nextKind = typeof act.kind === 'string' && ENTRY_KINDS.includes(/** @type {any} */ (act.kind)) ? act.kind : entry.kind
         const nextTags = Array.isArray(act.tags) && act.tags.length ? act.tags.map((t) => String(t)) : entry.tags
         if (nextTags.some((t) => redactSecrets(t) !== t)) {
           skipped.push({ id, action, reason: 'secret material detected in tags' })
+          continue
+        }
+        if (nextTags.some((t) => BOUNDARY_TAG_RE.test(t))) {
+          skipped.push({ id, action, reason: 'prompt boundary tag rejected in tags' })
           continue
         }
 
@@ -731,6 +743,10 @@ export function applyCurationPlan(store, plan, { scope, workspaceRoot = null, al
           let anchorProps = {}
           if (Array.isArray(act.citedFiles)) {
             if (act.citedFiles.length === 0) {
+              if ((entry.codeAnchors.length > 0 || target.codeAnchors.length > 0) && looksLikeCodeClaim(nextTitle, nextContent)) {
+                skipped.push({ id, action, reason: 'cannot unanchor code-claim entry via empty citedFiles' })
+                continue
+              }
               anchorProps = { codeAnchors: [], gitRev: null }
             } else {
               if (!workspaceRoot) { skipped.push({ id, action, reason: 'citedFiles requires workspaceRoot' }); continue }
@@ -772,6 +788,7 @@ export function applyCurationPlan(store, plan, { scope, workspaceRoot = null, al
               content: nextContent,
               tags: nextTags,
               sourceRef: entry.sourceRef || `curator:supersede:${id}`,
+              ...(promoteTrust ? { trustLevel: 'human' } : { trustLevel: entry.trustLevel }),
               ...anchorProps,
             })
             if (newEntry.id !== id) {
@@ -791,6 +808,10 @@ export function applyCurationPlan(store, plan, { scope, workspaceRoot = null, al
           let anchorProps = {}
           if (Array.isArray(act.citedFiles)) {
             if (act.citedFiles.length === 0) {
+              if (entry.codeAnchors.length > 0 && looksLikeCodeClaim(nextTitle, nextContent)) {
+                skipped.push({ id, action, reason: 'cannot unanchor code-claim entry via empty citedFiles' })
+                continue
+              }
               anchorProps = { codeAnchors: [], gitRev: null }
             } else {
               if (!workspaceRoot) { skipped.push({ id, action, reason: 'citedFiles requires workspaceRoot' }); continue }
@@ -818,6 +839,7 @@ export function applyCurationPlan(store, plan, { scope, workspaceRoot = null, al
               content: nextContent,
               tags: nextTags,
               sourceRef: entry.sourceRef || `curator:consolidate:${id}`,
+              ...(promoteTrust ? { trustLevel: 'human' } : { trustLevel: entry.trustLevel }),
               ...anchorProps,
             })
             applied.push({ id, action, newEntryId: newEntry.id })

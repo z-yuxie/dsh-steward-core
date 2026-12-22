@@ -1,6 +1,6 @@
 # @local/dsh-steward-core
 
-极简零依赖的 DeepSeek Harness（`0.3.0-rc.4`）跨会话记忆、只读记忆验真/整理子代理与独立跨家族剥离 CoT 审查插件（`v0.3.2`）。
+极简零依赖的 DeepSeek Harness（`0.3.0-rc.4`）跨会话记忆、后台异步抽取（Write-Behind）、只读记忆验真/整理子代理与独立跨家族剥离 CoT 审查插件（`v0.4.0`）。
 
 - **零外部运行时依赖**：纯现代 ESM `.js` + `// @ts-check` JSDoc，直接使用 Node `v24.22.x` 原生 `node:sqlite`。
 - **单库双态、克制边界**：宿主插件只做零 LLM 的**无状态单回合召回**、只读 `global` 共享骨架与严格隔离的工作区提案；所有生命周期收敛、评估审批与通用技能导入均在离线 CLI 完成。
@@ -29,17 +29,29 @@ dsh plugin --profile desktop add /path/to/dsh-steward-core
 - **SQLite 数据库**：无需删库；缺 `entries_fts` 的旧库首次打开时会自动回填既有行。
 - **CLI**：改用 Node 24 原生 `node:util` `parseArgs`；支持 `curate-packet`/`apply-plan` 使用 `--scope global --allow-global`。
 
-## v0.3.2 架构：1 确定性内核 + 3 只读能力子代理
+## v0.4.0 架构：1 确定性内核 + 3 只读记忆子代理角色 + 1 独立盲审
 
-插件采用**两层正交作用域**：
+插件采用**两层正交作用域** + **旁路异步 Write-Behind 抽取** + **来源可信度分级准入（Provenance-Tiered Admission Control）**：
 
-- **`global`（只读共享层）**：存放由人类通过离线 CLI 维护的通用技能与时间线骨架，默认对所有工作区**只读可见，严禁任何前台 Agent 工具写入或修改**；
+- **`global`（只读共享层）**：存放由人类通过离线 CLI 维护的通用技能与时间线骨架，默认对所有工作区**只读可见，严禁任何前台 Agent 或后台抽取直接写入/修改**；
 - **`ws:<basename>-<hash8>`（工作区私有层）**：基于 `workingDirectory` 向上查找 `.git` 根并规范化计算（与 CLI `scope --cwd` 共用同一函数），项目 A 与项目 B 严格读写隔离；无 `cwd` 时退化为 `session:<id>`。
+- **Write-Behind 后台抽取（`memory-extractor`）**：主工作 Agent 零提示词负担、零上下文污染。宿主监听 `agent/status`（`running → idle` 防抖）、`session/event`（`compaction/start` 同步快照兜底与 `turn/end` 累积上限触发）和 `agent/disposed`（仅取消清理），先走 0-LLM 确定性预过滤，再唤醒只读子代理抽取（Default-Empty 原则）。
+- **三级准入治理（3-Tier Provenance Admission）**：
+  - **Tier 3（丢弃）**：空内容、凭据泄漏、`<steward-memory>` 标签伪造、`confidence: 'low'`、精确/高相似重复。
+  - **Tier 2（低权重自动生效 `status: 'active', trustLevel: 'auto'`）**：仅限同时满足全部 7 道硬门控的条目——`tiered-auto` 模式、`ws:` 工作区、`!hasExternalTaint`（无网络/网页/MCP/未知工具污染）、`scopeHint: 'workspace'`、`kind` ∈ `fact | pitfall | preference`、`confidence: 'high'`、代码类主张必须带已落盘校验 `fresh` 的 `citedFiles`、且与存量 `active` 无潜在冲突。召回权重 ×`0.65`、标注 `[auto]`、正常衰减。
+  - **Tier 1（人工候选 `status: 'candidate'`）**：其余所有情况（含 `rule`/`skill`、`global` 提示、外部污染、缺失/未过检代码锚点、潜在冲突），一律留在工作区 `candidate` 队列。
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enablePreStepRecall` | `true` | 无状态单回合召回：仅在人类新消息（`source.kind === 'user'`）命中时当轮附带 `<steward-memory trust="reference-only">` 参考消息，无缓存、绝不黏滞到下一轮 |
-| `allowGlobalRead` | `true` | 工作区会话默认只读叠加 `global` 技能与骨架（`steward_propose` 仍严格禁止写入 `global`）；设为 `false` 则完全屏蔽 `global` |
+| `allowGlobalRead` | `true` | 工作区会话默认只读叠加 `global` 技能与骨架（`steward_propose` 与后台抽取均严格禁止写入 `global`）；设为 `false` 则完全屏蔽 `global` |
+| `enableAutoExtract` | `true` | 启用旁路 Write-Behind 后台 `memory-extractor`；自动跳过 `origin: 'subagent'` 与内部预设会话 |
+| `autoExtractAdmission` | `'tiered-auto'` | 自动抽取准入策略：`'tiered-auto'`（7 道硬门控通过则低权重自动生效，其余落 `candidate`）或 `'candidate-only'`（全部强制落 `candidate`） |
+| `extractIdleDebounceMs` | `45000` | `running → idle` 后等待防抖毫秒数（`500..300000`），期间用户追问自动取消重置 |
+| `extractCooldownMs` | `30000` | 抽取失败/超时后的会话冷却毫秒数（`0..300000`），期间不推进游标 |
+| `extractBatchTurns` | `6` | 单次累积人类轮次上限（`1..20`），超过则立即后台切片抽取 |
+| `extractBatchChars` | `8000` | 单次累积有效字符上限（`1000..30000`），超过则立即后台切片抽取 |
+| `extractTimeoutMs` | `20000` | 后台抽取子代理硬超时（`1000..60000` ms） |
 | `reviewerPreset` | `'steward-blind-reviewer'` | 内置零写、零 Shell、零网络只读子代理预设（由 `cordis.patch.yml` 注册）；若未注册，审查 fail-closed 返回 `verdict: 'ERROR'` |
 | `reviewerModels` | `[]` | 异构审校模型列表（如 `['anthropic/claude-sonnet-4', 'openai/gpt-5']`）；未配置跨家族模型时返回 `verdict: 'INCONCLUSIVE'` |
 | `allowedModels` | `[]` | 可选审校模型白名单；非空时仅允许白名单内模型参与审查，过滤为空直接返回 `ERROR` |
@@ -72,7 +84,7 @@ config:
 | --- | --- |
 | `steward_search` | 混合检索本地记忆与技能（FTS5 + bigram + 2 跳标签传播）；工作区可只读检索本工作区与 `global`，跨项目查询返回 `denied: true`；对带代码锚点条目自动执行 O(1) SHA-256 校验，漂移条目降权并自动标 `stale` |
 | `steward_load` | 按 `id` 读取单条完整记忆或技能；跨项目条目返回 `{ found: false, entry: null, denied: true }`；附带只读 `anchorVerification` |
-| `steward_propose` | 向**当前工作区**提交候选条目（**强制 `status: 'candidate'`**，禁止直写 `active`、禁止写 `global` 或其他项目）；仅沉淀非显而易见的坑点/约束/经验（拒绝原文凭据与超长内容）；支持传入 repo 相对路径 `citedFiles`（如 `src/store.js:58-72` 或 `src/store.js#symbol`）绑定 SHA-256 与 Git HEAD；已有非 `candidate` 条目直接拒绝降级且零元数据改动 |
+| `steward_propose` | 用户显式口令入口（如“帮我记住…”）向**当前工作区**提交候选条目（**强制 `status: 'candidate'`**，禁止直写 `active`、禁止写 `global` 或其他项目）；日常经验由后台异步抽取负责，主 Agent 无需主动调用。支持 `kind` 含 `preference` 及 `citedFiles` 绑定 SHA-256 与 Git HEAD |
 | `steward_blind_review` | **独立结构化审查工具（非不可绕过的写操作硬门控）**。通过只读 `spawn` 子代理执行无父历史审查；模型无法自传 `allowSameFamily` 豁免。无跨家族模型且宿主未开 `allowSameFamilyAdvisory` 返回 `INCONCLUSIVE`；同家族降级无缺陷时返回 `ADVISORY_PASS` |
 | `steward_verify_recall` | 确定性召回 + 无状态只读 `memory-verifier` 出库验真：查前核对代码文件，剔除过期/无关条目（过期自动标 `stale`），返回干净简报与无正文 `[SUSPECT id=...]` 路标指针 |
 | `steward_curate` | 无状态只读 `memory-curator` 候选审校与存量整理（`mode: 'candidates' \| 'consolidate'`）：返回经确定性校验的变更计划；仅在宿主 `curateAutoApply: true` 且 `apply: true` 时执行落库 |
@@ -103,7 +115,7 @@ steward-core verify --cwd /path/to/repo --apply
 # 离线睡眠维护（衰减/归档 + 标签残差重算；传 --cwd 同步执行锚点失效降级）
 steward-core sleep --cwd /path/to/repo --days-stale 30 --days-archive 90
 
-# 候选审批（仅允许 candidate，或 --force 配合 disputed；严禁复活 archived/superseded）
+# 候选审批（也支持将 active 的 auto 条目晋升为 human；严禁复活 archived/superseded）
 steward-core pending --cwd /path/to/repo
 steward-core approve <id> --eval eval.json --require-eval
 steward-core reject <id>

@@ -447,7 +447,7 @@ test('host steward_propose, steward_load, and agent/pre-step enforce admission g
     assert.equal(okCite.warnings, undefined);
 
     // Approve via CLI
-    execFileSync(process.execPath, [CLI_PATH, '--db', dbPath, 'approve', okCite.entry.id], { encoding: 'utf8' });
+    execFileSync(process.execPath, [CLI_PATH, '--db', dbPath, 'approve', okCite.entry.id, '--cwd', repo], { encoding: 'utf8' });
 
     // steward_load reports fresh anchorVerification
     const loadedFresh = await load.execute({ id: okCite.entry.id }, { agent: devAgent });

@@ -1,13 +1,16 @@
 // @ts-check
 
-/** @type {readonly ['fact', 'rule', 'skill', 'pitfall', 'event']} */
-export const ENTRY_KINDS = Object.freeze(['fact', 'rule', 'skill', 'pitfall', 'event']);
+/** @type {readonly ['fact', 'rule', 'skill', 'pitfall', 'preference', 'event']} */
+export const ENTRY_KINDS = Object.freeze(['fact', 'rule', 'skill', 'pitfall', 'preference', 'event']);
 
 /** @type {readonly ['candidate', 'active', 'stale', 'disputed', 'superseded', 'archived']} */
 export const ENTRY_STATUSES = Object.freeze(['candidate', 'active', 'stale', 'disputed', 'superseded', 'archived']);
 
+/** @type {readonly ['human', 'auto']} */
+export const TRUST_LEVELS = Object.freeze(['human', 'auto']);
+
 /** @type {Set<EntryKind>} */
-export const IMMUNE_DECAY_KINDS = new Set(['fact', 'rule', 'skill']);
+export const IMMUNE_DECAY_KINDS = new Set(['fact', 'rule', 'skill', 'preference']);
 
 export const DEFAULT_HALF_LIFE_DAYS = 30;
 export const MAX_TAGS_PER_ENTRY = 30;
@@ -16,8 +19,9 @@ export const MAX_ANCHOR_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_PROPOSAL_TITLE_CHARS = 160;
 export const MAX_PROPOSAL_CONTENT_CHARS = 4000;
 
-/** @typedef {'fact' | 'rule' | 'skill' | 'pitfall' | 'event'} EntryKind */
+/** @typedef {'fact' | 'rule' | 'skill' | 'pitfall' | 'preference' | 'event'} EntryKind */
 /** @typedef {'candidate' | 'active' | 'stale' | 'disputed' | 'superseded' | 'archived'} EntryStatus */
+/** @typedef {'human' | 'auto'} TrustLevel */
 /** @typedef {'healthy' | 'suspect' | 'recovering' | 'corrupt'} HealthState */
 /** @typedef {{ path: string, sha256: string, symbol?: string }} CodeAnchor */
 /** @typedef {{ path: string, reason: 'modified' | 'missing' | 'invalid', symbol?: string }} DriftedAnchor */
@@ -29,6 +33,7 @@ export const MAX_PROPOSAL_CONTENT_CHARS = 4000;
  * @property {string} id
  * @property {EntryKind} kind
  * @property {EntryStatus} status
+ * @property {TrustLevel} trustLevel
  * @property {string} scope
  * @property {string} title
  * @property {string} content
@@ -53,6 +58,7 @@ export const MAX_PROPOSAL_CONTENT_CHARS = 4000;
  * @property {string} [id]
  * @property {EntryKind} kind
  * @property {EntryStatus} [status]
+ * @property {TrustLevel} [trustLevel]
  * @property {string} [scope]
  * @property {string} title
  * @property {string} content

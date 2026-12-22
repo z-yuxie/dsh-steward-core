@@ -21,6 +21,12 @@ import {
   runMemoryVerifier,
 } from './memory-agents.js'
 import {
+  admitExtractedItems,
+  extractConversationSlice,
+  runMemoryExtractor,
+  shouldExtractSlice,
+} from './memory-extractor.js'
+import {
   stripAuthorBias,
   runBlindReview,
   createDshSubagentRunner,
@@ -62,7 +68,15 @@ function normalizeConfig(raw) {
     verifyMode: VERIFY_MODES.has(String(cfg.verifyMode)) ? String(cfg.verifyMode) : 'on-drift',
     verifyTimeoutMs: clamp(cfg.verifyTimeoutMs, 1000, 60_000, 15_000),
     curateAutoApply: cfg.curateAutoApply === true,
+    enableAutoExtract: cfg.enableAutoExtract !== false,
+    autoExtractAdmission: cfg.autoExtractAdmission === 'candidate-only' ? 'candidate-only' : 'tiered-auto',
+    extractIdleDebounceMs: clamp(cfg.extractIdleDebounceMs, 500, 300_000, 45_000),
+    extractCooldownMs: clamp(cfg.extractCooldownMs, 0, 300_000, 30_000),
+    extractBatchTurns: clamp(cfg.extractBatchTurns, 1, 20, 6),
+    extractBatchChars: clamp(cfg.extractBatchChars, 1000, 30_000, 8000),
+    extractTimeoutMs: clamp(cfg.extractTimeoutMs, 1000, 60_000, 20_000),
     reviewerModels: Array.isArray(cfg.reviewerModels) ? cfg.reviewerModels : [],
+    allowedModelsInvalid: cfg.allowedModels !== undefined && !Array.isArray(cfg.allowedModels),
     allowedModels: Array.isArray(cfg.allowedModels) ? cfg.allowedModels : [],
   }
 }
@@ -97,14 +111,15 @@ export function resolveAgentContext(ctx, agent, internalSessions, internalPreset
   }
   const wd = ctx?.get?.('workingDirectory')
   const remoteHost = agent?.session ? wd?.host?.(agent.session) : undefined
-  if (remoteHost && typeof remoteHost.cwd === 'string' && remoteHost.cwd.trim() && typeof remoteHost.id === 'string' && remoteHost.id.trim()) {
-    const safeHostId = remoteHost.id.trim().replace(/[^a-zA-Z0-9._-]+/g, '-')
-    const cwdHash = contentSha256(remoteHost.cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '')).slice(0, 8)
-    return { scope: `remote:${safeHostId}-${cwdHash}`, workspaceRoot: null }
+  if (remoteHost) {
+    if (typeof remoteHost.cwd === 'string' && remoteHost.cwd.trim() && typeof remoteHost.id === 'string' && remoteHost.id.trim()) {
+      const safeHostId = remoteHost.id.trim().replace(/[^a-zA-Z0-9._-]+/g, '-')
+      const cwdHash = contentSha256(remoteHost.cwd.trim().replace(/\\/g, '/').replace(/\/+$/, '')).slice(0, 8)
+      return { scope: `remote:${safeHostId}-${cwdHash}`, workspaceRoot: null }
+    }
+    return { scope: null, workspaceRoot: null }
   }
-  const cwdRaw = agent?.session
-    ? (remoteHost?.cwd ?? wd?.get?.(agent.session))
-    : undefined
+  const cwdRaw = agent?.session ? wd?.get?.(agent.session) : undefined
   const cwd = typeof cwdRaw === 'string' && cwdRaw.trim() ? cwdRaw.trim() : ''
   if (cwd) {
     const { scope, root } = resolveWorkspaceScope(cwd)
@@ -141,21 +156,26 @@ function canAutoStale(entry, callerScope) {
 
 /** @param {ReturnType<typeof normalizeConfig>} config @param {unknown} [parentModel] */
 function resolveMemoryAgentModel(config, parentModel) {
-  const allowSet = new Set(config.allowedModels.map((m) => modelParts(m).key).filter(Boolean))
+  if (config.allowedModelsInvalid) {
+    return { ok: false, modelHint: null, reason: 'allowedModels must be an array' }
+  }
+  const parsedAllow = config.allowedModels.map((m) => modelParts(m)).filter((p) => p.key)
+  if (config.allowedModels.length > 0 && parsedAllow.length === 0) {
+    return { ok: false, modelHint: null, reason: 'allowedModels contains no valid model identifiers' }
+  }
+  const isAllowed = (spec) => {
+    const p = modelParts(spec)
+    if (!p.key) return false
+    return parsedAllow.some((a) => (a.provider ? a.key === p.key : (!p.provider && a.model.toLowerCase() === p.model.toLowerCase())))
+  }
   if (!config.memoryAgentModel) {
-    if (allowSet.size > 0) {
-      const p = modelParts(parentModel)
-      if (!p.key || (!allowSet.has(p.key) && !allowSet.has(p.model.toLowerCase()))) {
-        return { ok: false, modelHint: null, reason: 'parent model is not in allowedModels and memoryAgentModel is unset' }
-      }
+    if (parsedAllow.length > 0 && !isAllowed(parentModel)) {
+      return { ok: false, modelHint: null, reason: 'parent model is not in allowedModels and memoryAgentModel is unset' }
     }
     return { ok: true, modelHint: null }
   }
-  if (allowSet.size > 0) {
-    const p = modelParts(config.memoryAgentModel)
-    if (!allowSet.has(p.key) && !allowSet.has(p.model.toLowerCase())) {
-      return { ok: false, modelHint: null, reason: 'memoryAgentModel is not in allowedModels' }
-    }
+  if (parsedAllow.length > 0 && !isAllowed(config.memoryAgentModel)) {
+    return { ok: false, modelHint: null, reason: 'memoryAgentModel is not in allowedModels' }
   }
   return { ok: true, modelHint: config.memoryAgentModel }
 }
@@ -341,9 +361,11 @@ export function apply(ctx, rawConfig = {}) {
             ctx.logger?.warn?.(`[steward-core] memory verifier skipped: ${modelCheck.reason}`)
           }
           // Single-pass deterministic fallback: preserves Turn-1 STALE:code-changed warning even when pre-existing stale entries exist
-          for (const r of recalledRaw.results) {
-            if (r.anchorStatus === 'drifted' && canAutoStale(r.entry, callerScope)) {
-              store.setStatus(r.entry.id, 'stale')
+          if (config.verifyMode !== 'off') {
+            for (const r of recalledRaw.results) {
+              if (r.anchorStatus === 'drifted' && canAutoStale(r.entry, callerScope)) {
+                store.setStatus(r.entry.id, 'stale')
+              }
             }
           }
           const formatted = formatRecallResults(recalledRaw.results, { maxChars: config.recallMaxChars })
@@ -361,7 +383,7 @@ export function apply(ctx, rawConfig = {}) {
             onActivationEnd: (childId) => internalSubagentSessions.delete(childId),
           })
           const vRes = await runMemoryVerifier(query, needsVerify, runner, { workspaceRoot })
-          if (payload?.signal?.aborted) return decision
+          if (disposed || payload?.signal?.aborted) return decision
           for (const s of vRes.staled) {
             if (canAutoStale(s.result.entry, callerScope)) store.setStatus(s.result.entry.id, 'stale')
           }
@@ -396,7 +418,7 @@ export function apply(ctx, rawConfig = {}) {
           hitIds = formatted.items.map((e) => e.id)
         }
 
-        if (!recallText || payload?.signal?.aborted) return decision
+        if (disposed || !recallText || payload?.signal?.aborted) return decision
         if (hitIds.length) store.recordHit(hitIds)
         const recallMsg = {
           id: randomUUID(),
@@ -415,6 +437,278 @@ export function apply(ctx, rawConfig = {}) {
       }
     })
     yield () => safeDispose(ctx, 'agent/pre-step', disposePreStep)
+
+    // Out-of-band Write-Behind background memory extractor (zero foreground prompt burden).
+    let disposed = false
+    const normSessionId = (session) => (typeof session?.id === 'string' ? session.id.trim() : '')
+    /** @type {Map<string, { timer: ReturnType<typeof setTimeout> | null, isReflushTimer: boolean, running: boolean, pendingReflush: boolean, pendingSnapshot: readonly any[] | null, abortController: AbortController | null, lastFailureAt: number }>} */
+    const extractStates = new Map()
+    const getExtractState = (sessionId) => {
+      let s = extractStates.get(sessionId)
+      if (!s) {
+        s = { timer: null, isReflushTimer: false, running: false, pendingReflush: false, pendingSnapshot: null, abortController: null, lastFailureAt: 0 }
+        extractStates.set(sessionId, s)
+      }
+      return s
+    }
+    const clearSessionExtractState = (sessionId, remove = false) => {
+      const s = extractStates.get(sessionId)
+      if (!s) return
+      if (s.timer && (remove || !s.isReflushTimer)) {
+        clearTimeout(s.timer)
+        s.timer = null
+        s.isReflushTimer = false
+      }
+      if (remove) {
+        if (s.abortController) {
+          try { s.abortController.abort(new Error('session disposed')) } catch { /* noop */ }
+        }
+        extractStates.delete(sessionId)
+      }
+    }
+    const scheduleDetached = (fn, ms) => {
+      const agentsSvc = ctx.get?.('agents') ?? ctx.agents
+      const timer = agentsSvc && typeof agentsSvc.withoutInitiator === 'function'
+        ? agentsSvc.withoutInitiator(() => setTimeout(fn, ms))
+        : setTimeout(fn, ms)
+      if (timer && typeof timer.unref === 'function') timer.unref()
+      return timer
+    }
+    const runDetached = (fn) => {
+      const agentsSvc = ctx.get?.('agents') ?? ctx.agents
+      if (agentsSvc && typeof agentsSvc.withoutInitiator === 'function') {
+        agentsSvc.withoutInitiator(fn)
+      } else {
+        fn()
+      }
+    }
+    const getAfterSeq = (session, watermark) => {
+      if (watermark) return watermark.lastSeq
+      const inherited = Number(session?.inheritedEventCount ?? 0)
+      return Number.isSafeInteger(inherited) && inherited > 0 ? inherited - 1 : -1
+    }
+    const isEligibleExtractAgent = (agent) => {
+      if (disposed || !config.enableAutoExtract || !agent?.session) return null
+      if (typeof agent.session.snapshotEvents !== 'function') return null
+      if (agent.session?.header?.origin === 'subagent') return null
+      const sessionId = normSessionId(agent.session)
+      if (!sessionId) return null
+      const agentsSvc = ctx.get?.('agents') ?? ctx.agents
+      if (agentsSvc && typeof agentsSvc.get === 'function' && agentsSvc.get(agent.id) !== agent) return null
+      const { scope, workspaceRoot } = resolveAgentContext(ctx, agent, internalSubagentSessions, internalPresets)
+      if (!scope || scope === 'global') return null
+      return { sessionId, scope, workspaceRoot }
+    }
+    /** @param {any} agent @param {readonly any[] | null} explicitSnapshot @param {string} trigger */
+    const runBackgroundExtract = async (agent, explicitSnapshot, trigger) => {
+      const eligible = isEligibleExtractAgent(agent)
+      if (!eligible) return
+      const { sessionId, scope, workspaceRoot } = eligible
+      const state = getExtractState(sessionId)
+      if (state.running) {
+        state.pendingReflush = true
+        if (explicitSnapshot) state.pendingSnapshot = explicitSnapshot
+        else state.pendingSnapshot = null
+        return
+      }
+      if (state.lastFailureAt > 0 && config.extractCooldownMs > 0) {
+        const elapsed = Date.now() - state.lastFailureAt
+        if (elapsed < config.extractCooldownMs) {
+          // Reschedule pending snapshot after cooldown rather than dropping it
+          if (explicitSnapshot && !state.timer) {
+            state.isReflushTimer = true
+            state.timer = scheduleDetached(() => {
+              state.timer = null
+              state.isReflushTimer = false
+              if (!disposed) void runBackgroundExtract(agent, explicitSnapshot, 'cooldown-retry')
+            }, config.extractCooldownMs - elapsed)
+          }
+          return
+        }
+      }
+
+      let events
+      try {
+        events = explicitSnapshot ?? agent.session.snapshotEvents()
+      } catch (err) {
+        ctx.logger?.warn?.('[steward-core] auto-extract snapshot failed:', err)
+        return
+      }
+      let watermark
+      try {
+        watermark = store.getExtractWatermark(sessionId)
+      } catch {
+        return
+      }
+      const afterSeq = getAfterSeq(agent.session, watermark)
+      const slice = extractConversationSlice(events, afterSeq, { priorTaint: Boolean(watermark?.tainted) })
+      if (slice.toSeq <= slice.fromSeq) return
+
+      const gate = shouldExtractSlice(slice)
+      if (!gate.extract) {
+        // Advance watermark on low-signal complete turns (never on incomplete_turn or mid-turn compaction prelude)
+        const skipAdvance = gate.reason === 'incomplete_turn' || trigger === 'compaction'
+        if (!disposed && !skipAdvance) {
+          try { store.setExtractWatermark(sessionId, slice.toSeq, Date.now(), { tainted: slice.hasExternalTaint }) } catch { /* store closing */ }
+        }
+        return
+      }
+
+      // Acquire in-flight guard synchronously BEFORE any await to eliminate TOCTOU duplicate spawns
+      state.running = true
+      const ac = new AbortController()
+      state.abortController = ac
+      try {
+        const subagents = ctx.get?.('subagents')
+        const agentPresets = ctx.get?.('agentPresets')
+        const modelCheck = resolveMemoryAgentModel(config, agent?.model?.current?.())
+        if (
+          !subagents
+          || typeof subagents.startActivation !== 'function'
+          || !config.memoryAgentPreset
+          || !modelCheck.ok
+          || !(await isPresetRegistered(agentPresets, config.memoryAgentPreset))
+        ) {
+          if (!modelCheck.ok) {
+            ctx.logger?.warn?.(`[steward-core] auto-extract skipped (${trigger}): ${modelCheck.reason}`)
+          }
+          return
+        }
+        // Re-verify liveness after async preset lookup
+        if (disposed || ac.signal.aborted || !isEligibleExtractAgent(agent)) return
+
+        const existingEntries = store.listEntries({ scope, limit: 20 })
+        const runner = createMemorySubagentRunner(subagents, agent, {
+          provider: 'spawn',
+          agentPreset: config.memoryAgentPreset,
+          signal: ac.signal,
+          modelHint: modelCheck.modelHint,
+          timeoutMs: config.extractTimeoutMs,
+          onActivationStart: (childId) => internalSubagentSessions.add(childId),
+          onActivationEnd: (childId) => internalSubagentSessions.delete(childId),
+        })
+        const res = await runMemoryExtractor(slice, existingEntries, runner)
+        if (disposed || ac.signal.aborted) return
+        if (res.status === 'ok') {
+          admitExtractedItems(store, res.items, {
+            scope,
+            workspaceRoot,
+            sessionId,
+            fromSeq: slice.fromSeq,
+            toSeq: slice.toSeq,
+            hasExternalTaint: slice.hasExternalTaint,
+            admissionMode: config.autoExtractAdmission,
+          })
+          store.setExtractWatermark(sessionId, slice.toSeq, Date.now(), { tainted: slice.hasExternalTaint })
+          state.lastFailureAt = 0
+        } else {
+          state.lastFailureAt = Date.now()
+          ctx.logger?.warn?.(`[steward-core] auto-extract (${trigger}) failed: ${res.error || res.status}`)
+        }
+      } catch (err) {
+        if (!disposed && !ac.signal.aborted) {
+          state.lastFailureAt = Date.now()
+          ctx.logger?.warn?.(`[steward-core] auto-extract (${trigger}) error:`, err)
+        }
+      } finally {
+        state.running = false
+        if (state.abortController === ac) state.abortController = null
+        if (!disposed && state.pendingReflush) {
+          const nextSnap = state.pendingSnapshot
+          state.pendingReflush = false
+          state.pendingSnapshot = null
+          if (state.timer) clearTimeout(state.timer)
+          state.isReflushTimer = Boolean(nextSnap)
+          const cooldownLeft = state.lastFailureAt > 0 && config.extractCooldownMs > 0
+            ? Math.max(0, config.extractCooldownMs - (Date.now() - state.lastFailureAt))
+            : 0
+          const delay = Math.max(cooldownLeft, nextSnap ? 0 : config.extractIdleDebounceMs)
+          state.timer = scheduleDetached(() => {
+            state.timer = null
+            state.isReflushTimer = false
+            if (!disposed) void runBackgroundExtract(agent, nextSnap, 'reflush')
+          }, delay)
+        }
+      }
+    }
+
+    const scheduleIdleOrBatch = (agent, trigger) => {
+      const eligible = isEligibleExtractAgent(agent)
+      if (!eligible) return
+      const { sessionId } = eligible
+      const state = getExtractState(sessionId)
+      if (state.timer && !state.isReflushTimer) { clearTimeout(state.timer); state.timer = null }
+      if (state.isReflushTimer) return
+      let delayMs = config.extractIdleDebounceMs
+      try {
+        const wm = store.getExtractWatermark(sessionId)
+        const slice = extractConversationSlice(agent.session.snapshotEvents(), getAfterSeq(agent.session, wm), { priorTaint: Boolean(wm?.tainted) })
+        if (slice.toSeq <= slice.fromSeq) return
+        if (slice.userTurnCount >= config.extractBatchTurns || slice.totalChars >= config.extractBatchChars) {
+          delayMs = 0
+        }
+      } catch {
+        return
+      }
+      state.isReflushTimer = false
+      state.timer = scheduleDetached(() => {
+        state.timer = null
+        if (!disposed) void runBackgroundExtract(agent, null, trigger)
+      }, delayMs)
+    }
+
+    const disposeStatus = ctx.on('agent/status', (payload) => {
+      const agent = payload?.agent
+      const status = payload?.status
+      const sid = normSessionId(agent?.session)
+      if (!sid) return
+      if (status === 'running') {
+        clearSessionExtractState(sid, false)
+        return
+      }
+      if (status === 'idle') {
+        scheduleIdleOrBatch(agent, 'idle')
+      }
+    })
+    const disposeSessionEvent = ctx.on('session/event', (session, event) => {
+      const sid = normSessionId(session)
+      if (disposed || !config.enableAutoExtract || !sid || !event) return
+      const agentsSvc = ctx.get?.('agents') ?? ctx.agents
+      const agent = agentsSvc?.get?.(sid)
+      if (!agent || !isEligibleExtractAgent(agent)) return
+      if (event.type === 'compaction/start') {
+        let snap = null
+        try { snap = session.snapshotEvents() } catch { return }
+        clearSessionExtractState(sid, false)
+        runDetached(() => { void runBackgroundExtract(agent, snap, 'compaction') })
+        return
+      }
+      if (event.type === 'turn/end') {
+        const reasonKind = event.data?.reason?.kind
+        if (reasonKind !== 'completed' && reasonKind !== 'max-tokens') return
+        try {
+          const wm = store.getExtractWatermark(sid)
+          const slice = extractConversationSlice(session.snapshotEvents(), getAfterSeq(session, wm), { priorTaint: Boolean(wm?.tainted) })
+          if (slice.userTurnCount >= config.extractBatchTurns || slice.totalChars >= config.extractBatchChars) {
+            clearSessionExtractState(sid, false)
+            runDetached(() => { void runBackgroundExtract(agent, null, 'batch') })
+          }
+        } catch { /* ignore */ }
+      }
+    })
+    const disposeAgentDisposed = ctx.on('agent/disposed', (payload) => {
+      const sid = normSessionId(payload?.agent?.session)
+      if (sid) clearSessionExtractState(sid, true)
+    })
+    yield () => {
+      disposed = true
+      safeDispose(ctx, 'agent/status', disposeStatus)
+      safeDispose(ctx, 'session/event', disposeSessionEvent)
+      safeDispose(ctx, 'agent/disposed', disposeAgentDisposed)
+      for (const sid of Array.from(extractStates.keys())) {
+        clearSessionExtractState(sid, true)
+      }
+    }
 
     const tools = [
       {
@@ -490,11 +784,11 @@ export function apply(ctx, rawConfig = {}) {
         name: 'steward_propose',
         host: 'independent',
         deferLoading: true,
-        description: 'Propose a workspace-scoped memory candidate for offline review. Store only non-discoverable pitfalls, non-obvious "why" constraints, preferences, and future plans — never copy directory trees or implementation details readable directly from code. Attach repo-relative citedFiles for claims/pitfalls tied to current codebase behavior; omit citedFiles for user preferences, personal context, or future plans/goals. Rejects direct active/global writes and raw secrets.',
+        description: 'Explicit user-requested entry point to propose a workspace-scoped memory candidate ("remember this"). Do NOT call unsolicited during normal tasks — background extraction handles routine learning out-of-band. Attach repo-relative citedFiles for claims/pitfalls tied to current codebase behavior; omit citedFiles for user preferences, personal context, or future plans/goals. Rejects direct active/global writes and raw secrets.',
         parameters: {
           type: 'object', additionalProperties: false, required: ['kind', 'title', 'content'],
           properties: {
-            kind: { type: 'string', enum: ['fact', 'rule', 'skill', 'pitfall', 'event'] },
+            kind: { type: 'string', enum: ['fact', 'rule', 'skill', 'pitfall', 'preference', 'event'] },
             title: { type: 'string' },
             content: { type: 'string' },
             scope: { type: 'string' },
@@ -623,6 +917,9 @@ export function apply(ctx, rawConfig = {}) {
             }
           }
 
+          if (config.allowedModelsInvalid) {
+            return { verdict: 'ERROR', error: 'allowedModels must be an array' }
+          }
           const parentModel = exec.agent?.model?.current?.()
           const parentFamily = inferModelFamily(parentModel?.provider, parentModel?.model)
           const allowSet = new Set(config.allowedModels.map((m) => modelParts(m).key).filter(Boolean))
@@ -763,6 +1060,9 @@ export function apply(ctx, rawConfig = {}) {
             onActivationEnd: (childId) => internalSubagentSessions.delete(childId),
           })
           const vRes = await runMemoryVerifier(query, recalled.results, runner, { workspaceRoot })
+          if (disposed || exec?.signal?.aborted) {
+            return { mode: 'aborted', verifierStatus: 'error', verified: [], staled: [], dropped: [], omitted: [], suspectPointers: [], text: '' }
+          }
           const staledOut = []
           for (const s of vRes.staled) {
             const persisted = canAutoStale(s.result.entry, callerScope)
@@ -841,6 +1141,9 @@ export function apply(ctx, rawConfig = {}) {
             onActivationEnd: (childId) => internalSubagentSessions.delete(childId),
           })
           const plan = await runMemoryCurator(packet, runner)
+          if (disposed || exec?.signal?.aborted) {
+            return { mode: 'aborted', status: 'error', actions: [], applied: [], skipped: [], advisoryOnly: true, reason: 'disposed or aborted' }
+          }
           if (plan.status !== 'ok') {
             return { ...plan, applied: [], skipped: [], advisoryOnly: true }
           }

@@ -10,6 +10,7 @@ import {
   MAX_ANCHORS_PER_ENTRY,
   MAX_ANCHOR_FILE_BYTES,
   MAX_TAGS_PER_ENTRY,
+  TRUST_LEVELS,
 } from './types.js';
 
 const MAX_NEIGHBORS = 24;
@@ -31,17 +32,20 @@ export const computeModelSig = (model, dim) => contentSha256(`${model}:${dim}`).
 /** @param {string} text @returns {string} */
 export function redactSecrets(text) {
   return String(text ?? '')
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED]')
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g, '[REDACTED]')
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^:\s/@?#]+:[^\s/?#"')]+@/gi, '$1[REDACTED]@')
     .replace(/(^|[\s"'`,;{[(])((?:proxy-)?authorization["']?\s*:\s*["']?(?:bearer|basic|token|digest)\s+)(?:\[REDACTED\]|"[^"]*"|'[^']*'|[^\s"'`,;)}\]]+)/gi, '$1$2[REDACTED]')
+    .replace(/(^|[\s"'`,;{[(])((?:proxy-)?authorization["']?\s*:\s*["']?)(?!\[REDACTED\])(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/-]{12,}=*/gi, '$1$2[REDACTED]')
     .replace(/(\bBearer\s+)(?!\[REDACTED\])(?:(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/-]{8,}=*|[A-Za-z0-9._~+/-]{16,}=*)/gi, '$1[REDACTED]')
-    .replace(/(^|[\s"'`,;{[(])(x-api-key["']?\s*:\s*["']?)(?:\[REDACTED\]|"[^"]*"|'[^']*'|[^\s"'`,;)}\]]+)/gi, '$1$2[REDACTED]')
+    .replace(/(^|[\s"'`,;{[(])((?:x-api-key|x-auth-token|x-access-token|private-token|api-key)["']?\s*:\s*["']?)(?:\[REDACTED\]|"[^"]*"|'[^']*'|[^\s"'`,;)}\]]+)/gi, '$1$2[REDACTED]')
     .replace(/(^|[\s"'`,;{[(])((?:set-)?cookie["']?\s*:\s*["']?)(?=[A-Za-z0-9_.-]+\s*=)(?:[^\r\n"'`}]+)/gi, '$1$2[REDACTED]')
-    .replace(/([?&](?:token|access_token|api[_-]?key|secret|password|passwd|auth|signature)=)[^&\s"'`]+/gi, '$1[REDACTED]')
+    .replace(/([?&](?:token|access_token|api[_-]?key|apikey|secret|client_secret|private_token|password|passwd|auth|jwt|bearer|session|signature|x-amz-signature)=)[^&\s"'`]+/gi, '$1[REDACTED]')
     .replace(/(--(?:token|api-key|apikey|secret|password|passwd|auth|bearer|client-secret)(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)/gi, '$1[REDACTED]')
-    .replace(/(\b(?!(?:MAX_TOKEN|MIN_TOKEN|USE_CREDENTIALS|TOKEN_LIMIT|TOKEN_COUNT)=)(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?))=)(?!(?:true|false|null|none|include|omit|same-origin|\d{1,6})(?:$|[\s"'`,;)}\]]))(?:"[^"]*"|'[^']*'|\S+)/g, '$1[REDACTED]')
-    .replace(/(\b(?:api[_-]?key|secret|password|passwd|access_token|private_key)=)(?!(?:true|false|null|none|include|omit|same-origin|\d{1,6})(?:$|[\s"'`,;)}\]]))(?:"[^"]*"|'[^']*'|\S+)/gi, '$1[REDACTED]')
-    .replace(/(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})/g, '[REDACTED]')
+    .replace(/(["']?(?:api[_-]?key|client_secret|access_token|private_key|refresh_token|secret|password|passwd|db_pass|auth_token|token)["']?\s*:\s*)(?!\[REDACTED\]|true\b|false\b|null\b)(?:"[^"]*"|'[^']*'|[^\s"'`,;)}\]]+)/gi, '$1[REDACTED]')
+    .replace(/(\b(?!(?:MAX_TOKEN|MIN_TOKEN|USE_CREDENTIALS|TOKEN_LIMIT|TOKEN_COUNT)=)(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?))=)(?!(?:true|false|null|none|include|omit|same-origin)(?:$|[\s"'`,;)}\]]))(?:"[^"]*"|'[^']*'|\S+)/g, '$1[REDACTED]')
+    .replace(/(\b(?:api[_-]?key|secret|password|passwd|access_token|private_key|db_pass|client_secret)=)(?!(?:true|false|null|none|include|omit|same-origin)(?:$|[\s"'`,;)}\]]))(?:"[^"]*"|'[^']*'|\S+)/gi, '$1[REDACTED]')
+    .replace(/(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{12,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|xapp-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{20,}|SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,})/g, '[REDACTED]')
+    .replace(/https?:\/\/(?:hooks\.slack\.com|discord(?:app)?\.com\/api\/webhooks)\/\S+/gi, '[REDACTED]')
     .replace(/(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED]');
 }
 
@@ -361,7 +365,7 @@ export function hashWorkspaceFile(workspaceRoot, relPath, cache) {
   }
 
   const rel = relative(realRoot, realTarget);
-  if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+  if (!rel || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\') || isAbsolute(rel)) {
     /** @type {{ ok: false, reason: 'invalid' }} */
     const escaped = { ok: false, reason: 'invalid' };
     cache?.set(fileKey, escaped);
@@ -471,7 +475,9 @@ export function verifyEntryAnchors(entry, workspaceRoot, hashCache) {
 /** @param {Record<string, any>} r @param {string[]} tags @returns {import('./types.js').MemoryEntry} */
 function mapEntry(r, tags) {
   return {
-    id: r.id, kind: r.kind, status: r.status, scope: r.scope, title: r.title, content: r.content,
+    id: r.id, kind: r.kind, status: r.status,
+    trustLevel: r.trust_level === 'human' ? 'human' : 'auto',
+    scope: r.scope, title: r.title, content: r.content,
     sha256: r.sha256, tags, sourceRef: r.source_ref || '', errorSignature: r.error_signature ?? null,
     embedding: deserializeEmbedding(r.embedding), modelSig: r.model_sig ?? null, locked: Boolean(r.locked),
     supersedesId: r.supersedes_id ?? null, codeAnchors: parseCodeAnchors(r.code_anchors),
@@ -523,7 +529,9 @@ function walkSkillFiles(dir, acc) {
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS entries (
-  id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, scope TEXT NOT NULL DEFAULT 'global',
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
+  trust_level TEXT NOT NULL DEFAULT 'human' CHECK (trust_level IN ('human', 'auto')),
+  scope TEXT NOT NULL DEFAULT 'global',
   title TEXT NOT NULL, content TEXT NOT NULL, search_text TEXT NOT NULL, sha256 TEXT NOT NULL,
   source_ref TEXT NOT NULL DEFAULT '', error_signature TEXT, embedding BLOB, model_sig TEXT,
   locked INTEGER NOT NULL DEFAULT 0, supersedes_id TEXT,
@@ -548,6 +556,13 @@ CREATE INDEX IF NOT EXISTS idx_entry_tags_tag ON entry_tags(tag_id);
 CREATE TABLE IF NOT EXISTS timeline_digests (
   id TEXT PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'global', period TEXT NOT NULL,
   summary TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(scope, period)
+);
+CREATE TABLE IF NOT EXISTS extract_watermarks (
+  session_id TEXT PRIMARY KEY,
+  last_seq INTEGER NOT NULL DEFAULT -1,
+  last_extracted_at INTEGER NOT NULL DEFAULT 0,
+  tainted INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS steward_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `;
@@ -580,6 +595,15 @@ export class StewardStore {
       }
       if (!entryCols.has('git_rev')) {
         db.exec('ALTER TABLE entries ADD COLUMN git_rev TEXT;');
+      }
+      if (!entryCols.has('trust_level')) {
+        db.exec("ALTER TABLE entries ADD COLUMN trust_level TEXT NOT NULL DEFAULT 'human';");
+      }
+      const wmCols = new Set(
+        /** @type {Array<{ name: string }>} */ (db.prepare('PRAGMA table_info(extract_watermarks)').all()).map((c) => c.name),
+      );
+      if (!wmCols.has('tainted')) {
+        db.exec('ALTER TABLE extract_watermarks ADD COLUMN tainted INTEGER NOT NULL DEFAULT 0;');
       }
       const existing = /** @type {{ sql: string } | undefined} */ (
         db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='entries_fts'").get()
@@ -689,9 +713,12 @@ export class StewardStore {
     if (!ENTRY_KINDS.includes(input.kind)) throw new Error(`Invalid entry kind: ${input.kind}`);
     const status = input.status ?? 'active';
     if (!ENTRY_STATUSES.includes(status)) throw new Error(`Invalid entry status: ${status}`);
+    const trustLevel = input.trustLevel ?? 'human';
+    if (!TRUST_LEVELS.includes(trustLevel)) throw new Error(`Invalid entry trustLevel: ${trustLevel}`);
     const scope = String(input.scope || 'global');
     const title = String(input.title ?? '').trim();
     const content = String(input.content ?? '').trim();
+    if (!title || !content) throw new Error('Entry title and content must be non-empty');
     const sha256 = contentSha256(`${title}\n${content}`);
     const tags = extractCleanTags(input.tags, `${title} ${content}`);
     const searchText = `${title}\n${content}\n${tags.join(' ')}\n${cjkCodeBigrams(`${title} ${content} ${tags.join(' ')}`)}`;
@@ -708,14 +735,30 @@ export class StewardStore {
       const anchorsJson = hasAnchors ? JSON.stringify(sanitizeCodeAnchors(input.codeAnchors)) : null;
       let id = ex?.id ?? input.id ?? randomUUID();
       if (ex) {
+        const existingTrust = ex.trust_level === 'human' ? 'human' : 'auto';
+        // Refuse silent mutation of human, locked, archived, or superseded rows by auto callers
+        if (existingTrust === 'human' && trustLevel === 'auto') {
+          return { entry: this._hydrateEntry(ex), deduplicated: true, skippedMutation: true };
+        }
+        if (Boolean(ex.locked) && (status !== ex.status || input.kind !== ex.kind || hasAnchors || (input.sourceRef !== undefined && input.sourceRef !== ex.source_ref))) {
+          return { entry: this._hydrateEntry(ex), deduplicated: true, skippedMutation: true };
+        }
+        if ((ex.status === 'archived' || ex.status === 'superseded') && status === 'active' && input.preserveExistingStatus !== false) {
+          return { entry: this._hydrateEntry(ex), deduplicated: true, skippedMutation: true };
+        }
+        if (ex.status === 'candidate' && existingTrust === 'human' && trustLevel === 'auto') {
+          return { entry: this._hydrateEntry(ex), deduplicated: true, skippedMutation: true };
+        }
         const protectDowngrade = status === 'candidate'
-          && (Boolean(ex.locked) || ex.status === 'active' || ex.status === 'superseded' || ex.status === 'archived');
+          && (Boolean(ex.locked) || ex.status === 'active' || ex.status === 'stale' || ex.status === 'disputed' || ex.status === 'superseded' || ex.status === 'archived');
         const nextStatus = (input.preserveExistingStatus || input.status === undefined || protectDowngrade)
           ? ex.status
           : status;
-        db.prepare(`UPDATE entries SET kind=?, status=?, title=?, content=?, search_text=?, source_ref=?,
+        // Never downgrade human-verified trust to auto
+        const nextTrust = existingTrust === 'human' ? 'human' : trustLevel;
+        db.prepare(`UPDATE entries SET kind=?, status=?, trust_level=?, title=?, content=?, search_text=?, source_ref=?,
           error_signature=?, embedding=?, model_sig=?, locked=?, supersedes_id=?, code_anchors=?, git_rev=?, updated_at=? WHERE id=?`).run(
-          input.kind, nextStatus, title, content, searchText,
+          input.kind, nextStatus, nextTrust, title, content, searchText,
           input.sourceRef ?? ex.source_ref, input.errorSignature !== undefined ? input.errorSignature : ex.error_signature,
           embBlob ?? ex.embedding ?? null, embBlob ? modelSig : (ex.model_sig ?? null),
           input.locked !== undefined ? (input.locked || ex.locked ? 1 : 0) : ex.locked,
@@ -725,10 +768,10 @@ export class StewardStore {
           now, id,
         );
       } else {
-        db.prepare(`INSERT INTO entries (id, kind, status, scope, title, content, search_text, sha256, source_ref,
+        db.prepare(`INSERT INTO entries (id, kind, status, trust_level, scope, title, content, search_text, sha256, source_ref,
           error_signature, embedding, model_sig, locked, supersedes_id, code_anchors, git_rev, hits, last_hit_at, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`).run(
-          id, input.kind, status, scope, title, content, searchText, sha256, input.sourceRef ?? '',
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`).run(
+          id, input.kind, status, trustLevel, scope, title, content, searchText, sha256, input.sourceRef ?? '',
           input.errorSignature ?? null, embBlob, modelSig, input.locked ? 1 : 0, input.supersedesId ?? null,
           anchorsJson ?? '[]', input.gitRev ?? null, now, now,
         );
@@ -800,7 +843,7 @@ export class StewardStore {
         content = `${summary} [sig:${signature}]`;
       }
       const { entry, deduplicated } = this.upsertEntry({
-        kind: 'pitfall', status: 'candidate', scope, title,
+        kind: 'pitfall', status: 'candidate', trustLevel: 'auto', scope, title,
         content, tags: extractCleanTags(['pitfall'], `${safeCommand} ${summary}`), sourceRef, errorSignature: signature,
       });
       if (deduplicated) {
@@ -818,11 +861,101 @@ export class StewardStore {
     return Number(this._db().prepare('UPDATE entries SET status=?, updated_at=? WHERE id=?').run(status, Date.now(), id).changes) > 0;
   }
 
+  /** @param {string} id @param {import('./types.js').TrustLevel} trustLevel */
+  setTrustLevel(id, trustLevel) {
+    if (!TRUST_LEVELS.includes(trustLevel)) throw new Error(`Invalid entry trustLevel: ${trustLevel}`);
+    return Number(this._db().prepare('UPDATE entries SET trust_level=?, updated_at=? WHERE id=?').run(trustLevel, Date.now(), id).changes) > 0;
+  }
+
+  /** @param {string} sessionId @returns {{ sessionId: string, lastSeq: number, lastExtractedAt: number, tainted: boolean, updatedAt: number } | null} */
+  getExtractWatermark(sessionId) {
+    const sid = String(sessionId ?? '').trim();
+    if (!sid) return null;
+    const row = /** @type {{ session_id: string, last_seq: number, last_extracted_at: number, tainted: number, updated_at: number } | undefined} */ (
+      this._db().prepare('SELECT session_id, last_seq, last_extracted_at, tainted, updated_at FROM extract_watermarks WHERE session_id=?').get(sid)
+    );
+    if (!row) return null;
+    return {
+      sessionId: row.session_id,
+      lastSeq: Number(row.last_seq),
+      lastExtractedAt: Number(row.last_extracted_at),
+      tainted: Boolean(row.tainted),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  /** @param {string} sessionId @param {number} lastSeq @param {number} [extractedAt] @param {{ tainted?: boolean }} [opts] */
+  setExtractWatermark(sessionId, lastSeq, extractedAt = Date.now(), opts = {}) {
+    const sid = String(sessionId ?? '').trim();
+    if (!sid || !Number.isSafeInteger(lastSeq) || lastSeq < -1) return false;
+    const now = Date.now();
+    const safeExtractedAt = (typeof extractedAt === 'number' && Number.isFinite(extractedAt))
+      ? Math.max(0, Math.trunc(extractedAt))
+      : now;
+    const nextTainted = opts?.tainted === true ? 1 : 0;
+    return this._tx(() => {
+      const db = this._db();
+      const ex = /** @type {{ last_seq: number, tainted: number } | undefined} */ (
+        db.prepare('SELECT last_seq, tainted FROM extract_watermarks WHERE session_id=?').get(sid)
+      );
+      if (ex && lastSeq < Number(ex.last_seq)) return false;
+      // Taint is sticky per session until manually reset
+      const mergedTainted = (ex?.tainted ? 1 : 0) | nextTainted;
+      db.prepare(`INSERT INTO extract_watermarks (session_id, last_seq, last_extracted_at, tainted, updated_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET last_seq=excluded.last_seq, last_extracted_at=excluded.last_extracted_at, tainted=excluded.tainted, updated_at=excluded.updated_at`).run(
+        sid, lastSeq, safeExtractedAt, mergedTainted, now,
+      );
+      return true;
+    });
+  }
+
+  /** @param {string} sessionId @param {number} [resetToSeq] */
+  resetExtractWatermark(sessionId, resetToSeq = -1) {
+    const sid = String(sessionId ?? '').trim();
+    if (!sid) return false;
+    const safeSeq = Number.isSafeInteger(resetToSeq) && resetToSeq >= -1 ? resetToSeq : -1;
+    const now = Date.now();
+    this._db().prepare(`INSERT INTO extract_watermarks (session_id, last_seq, last_extracted_at, tainted, updated_at)
+      VALUES (?, ?, 0, 0, ?)
+      ON CONFLICT(session_id) DO UPDATE SET last_seq=excluded.last_seq, updated_at=excluded.updated_at`).run(
+      sid, safeSeq, now,
+    );
+    return true;
+  }
+
+  /** @param {number} [maxAgeMs] @param {number} [maxRows] @param {number} [nowMs] */
+  pruneExtractWatermarks(maxAgeMs = 30 * MS_DAY, maxRows = 200, nowMs = Date.now()) {
+    const safeMaxAge = (typeof maxAgeMs === 'number' && Number.isFinite(maxAgeMs))
+      ? Math.max(0, maxAgeMs)
+      : 30 * MS_DAY;
+    const safeMaxRows = (typeof maxRows === 'number' && Number.isFinite(maxRows))
+      ? Math.max(0, Math.trunc(maxRows))
+      : 200;
+    const safeNow = (typeof nowMs === 'number' && Number.isFinite(nowMs)) ? nowMs : Date.now();
+    return this._tx(() => {
+      const db = this._db();
+      let deleted = Number(db.prepare('DELETE FROM extract_watermarks WHERE updated_at < ?').run(safeNow - safeMaxAge).changes);
+      const total = Number(/** @type {{ cnt: number }} */ (db.prepare('SELECT COUNT(*) AS cnt FROM extract_watermarks').get()).cnt);
+      if (total > safeMaxRows) {
+        const excess = total - safeMaxRows;
+        deleted += Number(
+          db.prepare('DELETE FROM extract_watermarks WHERE session_id IN (SELECT session_id FROM extract_watermarks ORDER BY updated_at ASC LIMIT ?)').run(excess).changes,
+        );
+      }
+      return deleted;
+    });
+  }
+
+  countExtractWatermarks() {
+    return Number(/** @type {{ cnt: number }} */ (this._db().prepare('SELECT COUNT(*) AS cnt FROM extract_watermarks').get()).cnt);
+  }
+
   /** @param {string} oldId @param {import('./types.js').UpsertEntryInput} newEntryInput */
   supersedeEntry(oldId, newEntryInput) {
     return this._tx(() => {
-      const old = /** @type {{ id: string, scope: string, sha256: string, status: string, locked: number } | undefined} */ (
-        this._db().prepare('SELECT id, scope, sha256, status, locked FROM entries WHERE id=?').get(oldId)
+      const old = /** @type {{ id: string, scope: string, sha256: string, status: string, locked: number, trust_level: string } | undefined} */ (
+        this._db().prepare('SELECT id, scope, sha256, status, locked, trust_level FROM entries WHERE id=?').get(oldId)
       );
       if (!old) throw new Error(`Entry not found: ${oldId}`);
       if (Boolean(old.locked)) {
@@ -848,11 +981,14 @@ export class StewardStore {
           throw new Error(`Cannot supersede into existing ${collision.status} entry: ${collision.id}`);
         }
       }
+      const oldTrust = old.trust_level === 'human' ? 'human' : 'auto';
+      const nextTrust = newEntryInput.trustLevel ?? oldTrust;
       this.setStatus(oldId, 'superseded');
       const { entry } = this.upsertEntry({
         ...newEntryInput,
         scope: nextScope,
         status: 'active',
+        trustLevel: nextTrust,
         supersedesId: oldId,
         codeAnchors: newEntryInput.codeAnchors ?? [],
         gitRev: newEntryInput.gitRev ?? null,
@@ -1003,13 +1139,15 @@ export class StewardStore {
     const db = this._db();
     /** @type {string[]} */ const staled = [];
     /** @type {string[]} */ const archived = [];
-    const rows = /** @type {Array<{ id: string, kind: import('./types.js').EntryKind, status: string, locked: number, last_hit_at: number | null, created_at: number, updated_at: number }>} */ (
-      db.prepare("SELECT id, kind, status, locked, last_hit_at, created_at, updated_at FROM entries WHERE status IN ('active', 'stale')").all()
+    const rows = /** @type {Array<{ id: string, kind: import('./types.js').EntryKind, status: string, trust_level: string, locked: number, last_hit_at: number | null, created_at: number, updated_at: number }>} */ (
+      db.prepare("SELECT id, kind, status, trust_level, locked, last_hit_at, created_at, updated_at FROM entries WHERE status IN ('active', 'stale')").all()
     );
     const setSt = db.prepare('UPDATE entries SET status=?, updated_at=? WHERE id=?');
     this._tx(() => {
       for (const r of rows) {
-        if (r.locked || IMMUNE_DECAY_KINDS.has(r.kind)) continue;
+        if (r.locked) continue;
+        // Only human-verified entries enjoy kind-based decay immunity; auto entries always decay
+        if (r.trust_level === 'human' && IMMUNE_DECAY_KINDS.has(r.kind)) continue;
         if (r.status === 'active' && nowMs - Math.max(r.last_hit_at ?? 0, r.updated_at ?? r.created_at) > safeDaysStale * MS_DAY) {
           setSt.run('stale', nowMs, r.id); staled.push(r.id);
         } else if (r.status === 'stale' && nowMs - Math.max(r.last_hit_at ?? 0, r.updated_at) > safeDaysArchive * MS_DAY) {
@@ -1017,6 +1155,7 @@ export class StewardStore {
         }
       }
     });
+    this.pruneExtractWatermarks(30 * MS_DAY, 200, nowMs);
     const anchorStaled = workspaceRoot
       ? this.verifyWorkspaceAnchors(workspaceRoot, { apply: true, includeStale: false }).markedStale
       : [];
@@ -1093,10 +1232,16 @@ export class StewardStore {
     const count = (sql) => Number(/** @type {{ cnt: number }} */ (db.prepare(sql).get()).cnt);
     /** @type {Record<string, number>} */ const byStatus = {};
     /** @type {Record<string, number>} */ const byKind = {};
+    /** @type {Record<string, number>} */ const byTrustLevel = { human: 0, auto: 0 };
     for (const r of /** @type {Array<{ status: string, cnt: number }>} */ (db.prepare('SELECT status, COUNT(*) AS cnt FROM entries GROUP BY status').all())) byStatus[r.status] = Number(r.cnt);
     for (const r of /** @type {Array<{ kind: string, cnt: number }>} */ (db.prepare('SELECT kind, COUNT(*) AS cnt FROM entries GROUP BY kind').all())) byKind[r.kind] = Number(r.cnt);
+    for (const r of /** @type {Array<{ trust_level: string, cnt: number }>} */ (db.prepare('SELECT trust_level, COUNT(*) AS cnt FROM entries GROUP BY trust_level').all())) {
+      const k = r.trust_level === 'human' ? 'human' : 'auto';
+      byTrustLevel[k] = (byTrustLevel[k] ?? 0) + Number(r.cnt);
+    }
     return {
-      total: count('SELECT COUNT(*) AS cnt FROM entries'), byStatus, byKind,
+      total: count('SELECT COUNT(*) AS cnt FROM entries'), byStatus, byKind, byTrustLevel,
+      extractWatermarks: this.countExtractWatermarks(),
       tags: count('SELECT COUNT(*) AS cnt FROM tags'), digests: count('SELECT COUNT(*) AS cnt FROM timeline_digests'),
       healthState: this.healthState, ftsMode: this.ftsMode,
     };
