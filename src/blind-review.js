@@ -1,4 +1,5 @@
 // @ts-check
+import { randomUUID } from 'node:crypto'
 
 /** @typedef {'critical'|'major'|'minor'|'nit'} FindingSeverity */
 /** @typedef {'BLOCK'|'REVISE'|'PASS'|'INCONCLUSIVE'|'ERROR'} GateVerdict */
@@ -379,7 +380,7 @@ function hasEvidenceAnchor(evidence, artifactsOrDiff, file) {
 const buildFinderPrompt = (p) => [
   'You are an independent read-only reviewer. Judge strictly from the sanitized artifact below.',
   'Every finding MUST include exact verbatim evidence from the artifact.',
-  'Return JSON: `{ "findings": [{ "severity": "critical|major|minor|nit", "claim": "...", "evidence": "...", "file"?: "...", "line"?: 1 }] }`.',
+  'Return your result by calling the `structured_output` tool with arguments matching `{ "findings": [{ "severity": "critical|major|minor|nit", "claim": "...", "evidence": "...", "file"?: "...", "line"?: 1 }] }`. Do NOT finish with a plain text answer.',
   `## Goal\n${p.goal || '(not provided)'}`,
   `## Rubric\n${p.rubric.length ? p.rubric.map((r, i) => `${i + 1}. ${r}`).join('\n') : '(none)'}`,
   `## Deterministic Checks\n${p.deterministicChecks.length ? p.deterministicChecks.map((c) => `- ${c}`).join('\n') : '(none)'}`,
@@ -390,7 +391,7 @@ const buildFinderPrompt = (p) => [
 const buildVerifierPrompt = (p, candidates) => [
   'You are a skeptical verifier. Attempt to FALSIFY each candidate finding against the exact artifact.',
   'Mark `grounded: true` ONLY if supported by verbatim evidence present in the artifact. Always provide a non-empty `reason`.',
-  'Return JSON: `{ "verdicts": [{ "id": 0, "index": 0, "grounded": true, "reason": "...", "evidence": "..." }] }`.',
+  'Return your result by calling the `structured_output` tool with arguments matching `{ "verdicts": [{ "id": 0, "index": 0, "grounded": true, "reason": "...", "evidence": "..." }] }`. Do NOT finish with a plain text answer.',
   `## Artifacts / Diff\n${p.artifactsOrDiff || '(empty)'}`,
   `## Candidate Findings\n${JSON.stringify(candidates.map((f, id) => ({ id, index: id, ...f })), null, 2)}`,
 ].join('\n\n')
@@ -514,16 +515,32 @@ function toAgentOptions(modelHint) {
   return slash > 0 && slash < t.length - 1 ? { provider: t.slice(0, slash), model: t.slice(slash + 1) } : { model: t }
 }
 
+/** @template T @param {Promise<T>} promise @param {AbortSignal} signal @returns {Promise<T>} */
+function raceWithSignal(promise, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(signal.reason ?? new Error('aborted')); return }
+    const onAbort = () => reject(signal.reason ?? new Error('aborted'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    Promise.resolve(promise).then(
+      (val) => { signal.removeEventListener('abort', onAbort); resolve(val) },
+      (err) => { signal.removeEventListener('abort', onAbort); reject(err) },
+    )
+  })
+}
+
 /**
  * Create a blind-review runner backed by DSH 0.3.0-rc.4 `ctx.subagents.startActivation`.
  * MUST use `provider: 'spawn'` (never `'acp'`) and a non-empty read-only `agentPreset`.
- * @param {{ startActivation: (spec: Record<string, unknown>) => Promise<{ result: Promise<any>, agent?: { id?: string }, agentId?: string, dispose?: () => Promise<void> }> }} subagents
+ * Races both startup and result against abort signal/timeout, pre-registers `childId`,
+ * and guards `dispose()` with a bounded timeout.
+ * @param {{ startActivation: (spec: Record<string, unknown>) => Promise<{ result: Promise<any>, childId?: string, agent?: { id?: string }, agentId?: string, dispose?: () => Promise<void> }> }} subagents
  * @param {unknown} parentAgent
  * @param {{
  *   provider?: string,
  *   agentPreset?: string,
  *   signal?: AbortSignal,
  *   reviewerModels?: Array<string | Record<string, unknown>>,
+ *   timeoutMs?: number,
  *   onActivationStart?: (agentId: string) => void,
  *   onActivationEnd?: (agentId: string) => void,
  * }} [options]
@@ -531,7 +548,7 @@ function toAgentOptions(modelHint) {
 export function createDshSubagentRunner(
   subagents,
   parentAgent,
-  { provider = 'spawn', agentPreset = '', signal, reviewerModels = [], onActivationStart, onActivationEnd } = {},
+  { provider = 'spawn', agentPreset = '', signal, reviewerModels = [], timeoutMs = 60_000, onActivationStart, onActivationEnd } = {},
 ) {
   if (provider === 'acp') {
     throw new Error("Blind review requires provider 'spawn'; 'acp' rejects agentOptions/agentPreset/outputSchema/maxDepth")
@@ -540,33 +557,73 @@ export function createDshSubagentRunner(
   if (!preset) {
     throw new Error('Blind review requires a non-empty read-only agentPreset')
   }
+  const clampedTimeout = Number.isFinite(Number(timeoutMs))
+    ? Math.max(1000, Math.min(300_000, Math.trunc(Number(timeoutMs))))
+    : 60_000
   let callIndex = 0
   /** @param {RunnerRequest} req */
   return async function dshSubagentRunner(req) {
     const idx = callIndex++
     const agentOptions = toAgentOptions(req.modelHint ?? (reviewerModels.length ? reviewerModels[idx % reviewerModels.length] : undefined))
-    /** @type {Record<string, unknown>} */
-    const spec = {
-      provider,
-      label: `steward-blind-review:${req.role}`,
-      signal: signal ?? new AbortController().signal,
-      delivery: 'caller',
-      prompt: [{ type: 'text', text: req.prompt }],
-      parent: parentAgent,
-      maxDepth: 1,
-      outputSchema: req.outputSchema,
-      agentPreset: preset,
-      ...(agentOptions ? { agentOptions } : {}),
+    const ac = new AbortController()
+    let timedOut = false
+    const onParentAbort = () => {
+      ac.abort(signal?.reason ?? new Error('parent signal aborted'))
     }
-    const activation = await subagents.startActivation(spec)
-    const childId = typeof activation?.childId === 'string' && activation.childId
-      ? activation.childId
-      : typeof activation?.agentId === 'string' && activation.agentId
-        ? activation.agentId
-        : typeof activation?.agent?.id === 'string' ? activation.agent.id : ''
-    if (childId) onActivationStart?.(childId)
+    if (signal) {
+      if (signal.aborted) onParentAbort()
+      else signal.addEventListener('abort', onParentAbort, { once: true })
+    }
+    const timer = setTimeout(() => {
+      timedOut = true
+      const err = new Error(`Blind review subagent timed out after ${clampedTimeout}ms`)
+      err.name = 'TimeoutError'
+      ac.abort(err)
+    }, clampedTimeout)
+    timer.unref?.()
+
+    const preChildId = randomUUID()
+    const trackedIds = new Set([preChildId])
+    let activation = null
     try {
-      const res = await activation.result
+      if (ac.signal.aborted) {
+        throw ac.signal.reason ?? new Error('aborted')
+      }
+      onActivationStart?.(preChildId)
+      /** @type {Record<string, unknown>} */
+      const spec = {
+        provider,
+        childId: preChildId,
+        label: `steward-blind-review:${req.role}`,
+        signal: ac.signal,
+        delivery: 'caller',
+        prompt: [{ type: 'text', text: req.prompt }],
+        parent: parentAgent,
+        maxDepth: 1,
+        outputSchema: req.outputSchema,
+        agentPreset: preset,
+        ...(agentOptions ? { agentOptions } : {}),
+      }
+      const activationPromise = Promise.resolve().then(() => subagents.startActivation(spec))
+      activationPromise.then(
+        (late) => {
+          if (ac.signal.aborted && late?.dispose) {
+            Promise.resolve().then(() => late.dispose()).catch(() => {})
+          }
+        },
+        () => {},
+      )
+      activation = await raceWithSignal(activationPromise, ac.signal)
+      const returnedId = typeof activation?.childId === 'string' && activation.childId
+        ? activation.childId
+        : typeof activation?.agentId === 'string' && activation.agentId
+          ? activation.agentId
+          : typeof activation?.agent?.id === 'string' ? activation.agent.id : ''
+      if (returnedId && !trackedIds.has(returnedId)) {
+        trackedIds.add(returnedId)
+        onActivationStart?.(returnedId)
+      }
+      const res = await raceWithSignal(Promise.resolve(activation.result), ac.signal)
       if (res?.stopReason !== 'completed') {
         throw new Error(`Blind review subagent stopped with '${String(res?.stopReason ?? 'unknown')}'${res?.diagnostic ? `: ${res.diagnostic}` : ''}`)
       }
@@ -575,9 +632,32 @@ export function createDshSubagentRunner(
         return res.output.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n')
       }
       return ''
+    } catch (err) {
+      if (timedOut && !(err && typeof err === 'object' && /** @type {any} */ (err).name === 'TimeoutError')) {
+        const te = new Error(`Blind review subagent timed out after ${clampedTimeout}ms`)
+        te.name = 'TimeoutError'
+        throw te
+      }
+      throw err
     } finally {
-      if (childId) onActivationEnd?.(childId)
-      await activation?.dispose?.()
+      clearTimeout(timer)
+      if (signal) signal.removeEventListener('abort', onParentAbort)
+      for (const id of trackedIds) onActivationEnd?.(id)
+      if (activation?.dispose) {
+        const disposeLimit = Math.min(2000, clampedTimeout)
+        let dt = null
+        try {
+          await Promise.race([
+            Promise.resolve().then(() => activation.dispose()),
+            new Promise((resolve) => {
+              dt = setTimeout(resolve, disposeLimit)
+              dt.unref?.()
+            }),
+          ])
+        } catch { /* ignore cleanup error */ } finally {
+          if (dt) clearTimeout(dt)
+        }
+      }
     }
   }
 }

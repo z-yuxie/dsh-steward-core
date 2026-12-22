@@ -1,6 +1,6 @@
 # @local/dsh-steward-core
 
-极简零依赖的 DeepSeek Harness（`0.3.0-rc.4`）跨会话记忆、只读记忆验真/整理子代理与独立跨家族剥离 CoT 审查插件（`v0.3.1`）。
+极简零依赖的 DeepSeek Harness（`0.3.0-rc.4`）跨会话记忆、只读记忆验真/整理子代理与独立跨家族剥离 CoT 审查插件（`v0.3.2`）。
 
 - **零外部运行时依赖**：纯现代 ESM `.js` + `// @ts-check` JSDoc，直接使用 Node `v24.22.x` 原生 `node:sqlite`。
 - **单库双态、克制边界**：宿主插件只做零 LLM 的**无状态单回合召回**、只读 `global` 共享骨架与严格隔离的工作区提案；所有生命周期收敛、评估审批与通用技能导入均在离线 CLI 完成。
@@ -22,13 +22,14 @@ dsh plugin --profile desktop add /path/to/dsh-steward-core
 - 环境变量 `DSH_STEWARD_DB` 优先；
 - 否则为 `<DSH_HOME || ~/.dsh>/steward/memory.db`。
 
-### 升级说明（`v0.2.x / v0.3.0` → `v0.3.1`）
+### 升级说明（`v0.3.1` → `v0.3.2`）
 
-> **重要**：`v0.3.1` 在 `cordis.patch.yml` 中为 **`preset-steward-memory-agent`** 补齐了 DSH 只读文件工具提供方（`@deepseek-ai/dsh-tool-fs` 仅启用 `read: true` + `@deepseek-ai/dsh-tool-fs-search` + `tool-registry-native(allow: [read, glob, grep])`）。升级后请重新应用/加载插件补丁并重启 Desktop。
+> **重要**：`v0.3.2` 在 `cordis.patch.yml` 的两个只读预设（`steward-memory-agent` 与 `steward-blind-reviewer`）中放行了 DSH `outputSchema` 必需的 **`structured_output`** 工具并补充了调用指令。升级后请重新应用插件补丁并重启 Desktop。
 
-- **SQLite 数据库**：无需删库；旧库原地幂等保留。
+- **SQLite 数据库**：无需删库；缺 `entries_fts` 的旧库首次打开时会自动回填既有行。
+- **CLI**：改用 Node 24 原生 `node:util` `parseArgs`；支持 `curate-packet`/`apply-plan` 使用 `--scope global --allow-global`。
 
-## v0.3.1 架构：1 确定性内核 + 3 只读能力子代理
+## v0.3.2 架构：1 确定性内核 + 3 只读能力子代理
 
 插件采用**两层正交作用域**：
 
@@ -112,10 +113,10 @@ steward-core restore <id> --cwd /path/to/repo
 # 原子覆写旧规则（不传 --scope / --cwd 时自动继承旧条目原 scope 与 kind；可选 --cited-files 重绑锚点）
 steward-core supersede <oldId> --title "新规则" --content "新内容" --cwd /path/to/repo --cited-files src/store.js,src/retrieval.js
 
-# 导出工作区候选审校 / 存量整理数据包（供离线/外部 agent 生成 plan.json）
+# 导出工作区或全局候选审校 / 存量整理数据包（供离线/外部 agent 生成 plan.json）
 steward-core curate-packet --cwd /path/to/repo --mode candidates --limit 20
 
-# 以确定性单线程写者校验并执行 curation plan（拒绝 global，除非显式传 --allow-global）
+# 以确定性单线程写者校验并执行 curation plan（全局层须显式传 --scope global --allow-global）
 steward-core apply-plan ./plan.json --cwd /path/to/repo
 
 # 写入稳定时间线骨架摘要（global 骨架对所有工作区只读可见）

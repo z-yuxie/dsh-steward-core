@@ -33,14 +33,15 @@ export function redactSecrets(text) {
   return String(text ?? '')
     .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED]')
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^:\s/@?#]+:[^\s/?#"')]+@/gi, '$1[REDACTED]@')
-    .replace(/(^|[\s"'`,;{[(])((?:proxy-)?authorization\s*:\s*(?:(?:bearer|basic|token)\s+)?)(?:\[REDACTED\]|"[^"]*"|'[^']*'|[^\s"'`,;)}\]]+)/gi, '$1$2[REDACTED]')
-    .replace(/(\bBearer\s+)(?!\[REDACTED\])(?:(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/-]{4,}=*|[A-Za-z0-9._~+/-]{16,}=*)/gi, '$1[REDACTED]')
-    .replace(/(^|[\s"'`,;{[(])(x-api-key\s*:\s*)(?:\[REDACTED\]|"[^"]*"|'[^']*'|[^\s"'`,;)}\]]+)/gi, '$1$2[REDACTED]')
-    .replace(/(^|[\s"'`,;{[(])((?:set-)?cookie\s*:\s*)(?:[^\r\n"'`}]+)/gi, '$1$2[REDACTED]')
-    .replace(/([?&](?:token|access_token|api[_-]?key|key|secret|password|passwd|auth|signature)=)[^&\s"'`]+/gi, '$1[REDACTED]')
+    .replace(/(^|[\s"'`,;{[(])((?:proxy-)?authorization["']?\s*:\s*["']?(?:bearer|basic|token|digest)\s+)(?:\[REDACTED\]|"[^"]*"|'[^']*'|[^\s"'`,;)}\]]+)/gi, '$1$2[REDACTED]')
+    .replace(/(\bBearer\s+)(?!\[REDACTED\])(?:(?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/-]{8,}=*|[A-Za-z0-9._~+/-]{16,}=*)/gi, '$1[REDACTED]')
+    .replace(/(^|[\s"'`,;{[(])(x-api-key["']?\s*:\s*["']?)(?:\[REDACTED\]|"[^"]*"|'[^']*'|[^\s"'`,;)}\]]+)/gi, '$1$2[REDACTED]')
+    .replace(/(^|[\s"'`,;{[(])((?:set-)?cookie["']?\s*:\s*["']?)(?=[A-Za-z0-9_.-]+\s*=)(?:[^\r\n"'`}]+)/gi, '$1$2[REDACTED]')
+    .replace(/([?&](?:token|access_token|api[_-]?key|secret|password|passwd|auth|signature)=)[^&\s"'`]+/gi, '$1[REDACTED]')
     .replace(/(--(?:token|api-key|apikey|secret|password|passwd|auth|bearer|client-secret)(?:=|\s+))(?:"[^"]*"|'[^']*'|\S+)/gi, '$1[REDACTED]')
-    .replace(/((?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?))=)(?:"[^"]*"|'[^']*'|\S+)/g, '$1[REDACTED]')
-    .replace(/(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})/g, '[REDACTED]')
+    .replace(/(\b(?!(?:MAX_TOKEN|MIN_TOKEN|USE_CREDENTIALS|TOKEN_LIMIT|TOKEN_COUNT)=)(?:[A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY|ACCESS_KEY|CREDENTIALS?))=)(?!(?:true|false|null|none|include|omit|same-origin|\d{1,6})(?:$|[\s"'`,;)}\]]))(?:"[^"]*"|'[^']*'|\S+)/g, '$1[REDACTED]')
+    .replace(/(\b(?:api[_-]?key|secret|password|passwd|access_token|private_key)=)(?!(?:true|false|null|none|include|omit|same-origin|\d{1,6})(?:$|[\s"'`,;)}\]]))(?:"[^"]*"|'[^']*'|\S+)/gi, '$1[REDACTED]')
+    .replace(/(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{12,}|sk_(?:live|test)_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})/g, '[REDACTED]')
     .replace(/(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED]');
 }
 
@@ -76,10 +77,11 @@ export function resolveWorkspaceScope(dirPath) {
   if (existsSync(root)) {
     try { root = realpathSync(root); } catch { /* fall back to lexical path */ }
   }
-  const slashes = root.replace(/\\/g, '/').replace(/\/+$/, '');
-  const canonical = (process.platform === 'win32' || /^[A-Za-z]:\//.test(slashes))
-    ? slashes.toLowerCase()
-    : slashes;
+  const trimmed = root.replace(/\\/g, '/').replace(/\/+$/, '');
+  const withRootSlash = trimmed === '' ? '/' : (/^[A-Za-z]:$/.test(trimmed) ? `${trimmed}/` : trimmed);
+  const canonical = (process.platform === 'win32' || /^[A-Za-z]:\//.test(withRootSlash))
+    ? withRootSlash.toLowerCase()
+    : withRootSlash;
   const base = posix.basename(canonical).replace(/[^a-zA-Z0-9._-]+/g, '-') || 'root';
   const hash = contentSha256(canonical).slice(0, 8);
   return { scope: `ws:${base}-${hash}`, root: canonical };
@@ -194,7 +196,7 @@ export function parseCitedFileSpec(raw) {
     symbol = pathPart.slice(hashIdx + 1).trim();
     pathPart = pathPart.slice(0, hashIdx).trim();
   }
-  pathPart = pathPart.replace(/:L?\d+(?:-L?\d+)?$/i, '').trim();
+  pathPart = pathPart.replace(/:L?\d+(?::\d+)?(?:-L?\d+(?::\d+)?)?$/i, '').trim();
   if (!pathPart) return { ok: false, reason: 'empty path' };
   if (/^[a-zA-Z]:/.test(pathPart) || pathPart.startsWith('/') || pathPart.startsWith('\\')) {
     return { ok: false, reason: 'absolute paths are not allowed' };
@@ -206,6 +208,7 @@ export function parseCitedFileSpec(raw) {
   for (const seg of rawSegs) {
     if (!seg || seg === '.') continue;
     if (seg === '..') return { ok: false, reason: 'path traversal (..) is not allowed' };
+    if (seg.includes(':')) return { ok: false, reason: 'colon (:) is not allowed in path segments' };
     cleanSegs.push(seg);
   }
   if (!cleanSegs.length) return { ok: false, reason: 'empty path' };
@@ -441,6 +444,11 @@ export function verifyEntryAnchors(entry, workspaceRoot, hashCache) {
   if (!workspaceRoot) return { status: 'unverified', drifted: [] };
   const { scope: wsScope, root: wsRoot } = resolveWorkspaceScope(workspaceRoot);
   if (entry.scope !== wsScope) return { status: 'unverified', drifted: [] };
+  try {
+    if (!existsSync(wsRoot) || !statSync(wsRoot).isDirectory()) return { status: 'unverified', drifted: [] };
+  } catch {
+    return { status: 'unverified', drifted: [] };
+  }
   /** @type {import('./types.js').DriftedAnchor[]} */
   const drifted = [];
   for (const anchor of entry.codeAnchors) {
@@ -588,6 +596,7 @@ export class StewardStore {
           this.ftsMode = 'unicode61';
         }
         db.prepare("INSERT OR REPLACE INTO steward_meta (key, value) VALUES ('fts_mode', ?)").run(this.ftsMode);
+        db.exec('INSERT INTO entries_fts (entry_id, title, content, search_text) SELECT id, title, content, search_text FROM entries;');
       }
       this.db = db;
       this._closed = false;
@@ -611,13 +620,13 @@ export class StewardStore {
     this._txDepth++;
     try {
       const res = fn();
-      this._txDepth--;
       db.exec(sp ? `RELEASE SAVEPOINT ${sp};` : 'COMMIT;');
       return res;
     } catch (err) {
-      this._txDepth--;
       try { db.exec(sp ? `ROLLBACK TO SAVEPOINT ${sp}; RELEASE SAVEPOINT ${sp};` : 'ROLLBACK;'); } catch { /* noop */ }
       throw err;
+    } finally {
+      this._txDepth = Math.max(0, this._txDepth - 1);
     }
   }
 
@@ -775,16 +784,29 @@ export class StewardStore {
     return this._tx(() => {
       const db = this._db();
       const ex = /** @type {Record<string, any> | undefined} */ (
-        db.prepare("SELECT * FROM entries WHERE scope=? AND kind='pitfall' AND error_signature=? ORDER BY updated_at DESC LIMIT 1").get(scope, signature)
+        db.prepare("SELECT * FROM entries WHERE scope=? AND kind='pitfall' AND error_signature=? AND status NOT IN ('archived', 'superseded') ORDER BY updated_at DESC LIMIT 1").get(scope, signature)
       );
       if (ex) {
         db.prepare('UPDATE entries SET hits=hits+1, last_hit_at=?, updated_at=? WHERE id=?').run(now, now, ex.id);
         return { entry: this._hydrateEntry(/** @type {Record<string, any>} */ (db.prepare('SELECT * FROM entries WHERE id=?').get(ex.id))), created: false };
       }
-      const { entry } = this.upsertEntry({
-        kind: 'pitfall', status: 'candidate', scope, title: summary.slice(0, 80) || 'Tool pitfall',
-        content: summary, tags: extractCleanTags(['pitfall'], `${safeCommand} ${summary}`), sourceRef, errorSignature: signature,
+      const title = summary.slice(0, 80) || 'Tool pitfall';
+      let content = summary;
+      const sha = contentSha256(`${title}\n${content}`);
+      const shaCol = /** @type {{ id: string, kind: string, status: string } | undefined} */ (
+        db.prepare('SELECT id, kind, status FROM entries WHERE scope=? AND sha256=?').get(scope, sha)
+      );
+      if (shaCol && (shaCol.kind !== 'pitfall' || shaCol.status === 'archived' || shaCol.status === 'superseded')) {
+        content = `${summary} [sig:${signature}]`;
+      }
+      const { entry, deduplicated } = this.upsertEntry({
+        kind: 'pitfall', status: 'candidate', scope, title,
+        content, tags: extractCleanTags(['pitfall'], `${safeCommand} ${summary}`), sourceRef, errorSignature: signature,
       });
+      if (deduplicated) {
+        db.prepare('UPDATE entries SET hits=hits+1, last_hit_at=?, updated_at=? WHERE id=?').run(now, now, entry.id);
+        return { entry: this._hydrateEntry(/** @type {Record<string, any>} */ (db.prepare('SELECT * FROM entries WHERE id=?').get(entry.id))), created: false };
+      }
       db.prepare('UPDATE entries SET hits=1, last_hit_at=? WHERE id=?').run(now, entry.id);
       return { entry: this._hydrateEntry(/** @type {Record<string, any>} */ (db.prepare('SELECT * FROM entries WHERE id=?').get(entry.id))), created: true };
     });
@@ -799,11 +821,18 @@ export class StewardStore {
   /** @param {string} oldId @param {import('./types.js').UpsertEntryInput} newEntryInput */
   supersedeEntry(oldId, newEntryInput) {
     return this._tx(() => {
-      const old = /** @type {{ id: string, scope: string, sha256: string } | undefined} */ (
-        this._db().prepare('SELECT id, scope, sha256 FROM entries WHERE id=?').get(oldId)
+      const old = /** @type {{ id: string, scope: string, sha256: string, status: string, locked: number } | undefined} */ (
+        this._db().prepare('SELECT id, scope, sha256, status, locked FROM entries WHERE id=?').get(oldId)
       );
       if (!old) throw new Error(`Entry not found: ${oldId}`);
-      const nextScope = String(newEntryInput.scope ?? old.scope);
+      if (Boolean(old.locked)) {
+        throw new Error(`Cannot supersede locked entry: ${oldId}`);
+      }
+      if (old.status === 'archived' || old.status === 'superseded') {
+        throw new Error(`Cannot supersede ${old.status} entry: ${oldId}`);
+      }
+      const rawScope = typeof newEntryInput.scope === 'string' ? newEntryInput.scope.trim() : '';
+      const nextScope = rawScope || old.scope || 'global';
       const nextSha = contentSha256(`${String(newEntryInput.title ?? '').trim()}\n${String(newEntryInput.content ?? '').trim()}`);
       if (nextScope === old.scope && nextSha === old.sha256) {
         throw new Error('Cannot supersede entry with identical content');
@@ -815,15 +844,19 @@ export class StewardStore {
         if (Boolean(collision.locked)) {
           throw new Error(`Cannot supersede into existing locked entry: ${collision.id}`);
         }
-        if (collision.status === 'archived' || collision.status === 'superseded') {
-          throw new Error(`Cannot resurrect ${collision.status} entry via supersede: ${collision.id}`);
-        }
-        if (collision.status === 'active') {
-          throw new Error(`Replacement content duplicates existing active entry: ${collision.id}`);
+        if (collision.status !== 'candidate') {
+          throw new Error(`Cannot supersede into existing ${collision.status} entry: ${collision.id}`);
         }
       }
       this.setStatus(oldId, 'superseded');
-      const { entry } = this.upsertEntry({ ...newEntryInput, scope: nextScope, status: 'active', supersedesId: oldId });
+      const { entry } = this.upsertEntry({
+        ...newEntryInput,
+        scope: nextScope,
+        status: 'active',
+        supersedesId: oldId,
+        codeAnchors: newEntryInput.codeAnchors ?? [],
+        gitRev: newEntryInput.gitRev ?? null,
+      });
       return { oldId, newEntry: entry };
     });
   }
@@ -965,6 +998,8 @@ export class StewardStore {
 
   /** @param {import('./types.js').SleepOptions} [opts] @returns {import('./types.js').SleepSummary} */
   sleepMaintenance({ daysStale = 30, daysArchive = 90, nowMs = Date.now(), workspaceRoot = null } = {}) {
+    const safeDaysStale = Math.max(0, Number.isFinite(Number(daysStale)) ? Number(daysStale) : 30);
+    const safeDaysArchive = Math.max(0, Number.isFinite(Number(daysArchive)) ? Number(daysArchive) : 90);
     const db = this._db();
     /** @type {string[]} */ const staled = [];
     /** @type {string[]} */ const archived = [];
@@ -975,9 +1010,9 @@ export class StewardStore {
     this._tx(() => {
       for (const r of rows) {
         if (r.locked || IMMUNE_DECAY_KINDS.has(r.kind)) continue;
-        if (r.status === 'active' && nowMs - (r.last_hit_at ?? r.created_at) > daysStale * MS_DAY) {
+        if (r.status === 'active' && nowMs - Math.max(r.last_hit_at ?? 0, r.updated_at ?? r.created_at) > safeDaysStale * MS_DAY) {
           setSt.run('stale', nowMs, r.id); staled.push(r.id);
-        } else if (r.status === 'stale' && nowMs - (r.last_hit_at ?? r.updated_at) > daysArchive * MS_DAY) {
+        } else if (r.status === 'stale' && nowMs - Math.max(r.last_hit_at ?? 0, r.updated_at) > safeDaysArchive * MS_DAY) {
           setSt.run('archived', nowMs, r.id); archived.push(r.id);
         }
       }

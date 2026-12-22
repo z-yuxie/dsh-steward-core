@@ -231,7 +231,7 @@ export function recallMemories(store, query, options = {}) {
       decayFactor,
       novelty: 1,
       sources: cand.sources,
-      /** @type {import('./types.js').AnchorStatus} */ anchorStatus: 'none',
+      /** @type {import('./types.js').AnchorStatus} */ anchorStatus: entry.codeAnchors.length ? 'unverified' : 'none',
       /** @type {import('./types.js').DriftedAnchor[]} */ driftedAnchors: [],
     };
   }).sort((a, b) => b.score - a.score);
@@ -296,40 +296,43 @@ export function recallMemories(store, query, options = {}) {
 /** @param {import('./store.js').StewardStore} store @param {string | string[]} [scopeOrScopes] @param {number} [maxTokens] */
 export function formatStableSkeleton(store, scopeOrScopes = 'global', maxTokens = 800) {
   const maxChars = Math.max(0, Math.floor(maxTokens * 4));
-  const digests = store.listDigests(scopeOrScopes, 100).slice().sort((a, b) => a.period.localeCompare(b.period));
+  const digestsNewestFirst = store.listDigests(scopeOrScopes, 100);
   const header = '[Steward Timeline]';
   const prefixLines = [MEMORY_OPEN_TAG, MEMORY_TRUST_NOTICE, header];
   const prefix = prefixLines.join('\n');
   const suffix = `\n${MEMORY_CLOSE_TAG}`;
-  if (!digests.length || maxChars < prefix.length + suffix.length) return '';
-  const lines = [...prefixLines];
+  if (!digestsNewestFirst.length || maxChars < prefix.length + suffix.length) return '';
+  /** @type {string[]} */ const picked = [];
   let len = prefix.length;
-  let count = 0;
-  for (const d of digests) {
+  for (const d of digestsNewestFirst) {
     const safePeriod = escapeMemoryBoundary(String(d.period ?? '').replace(/\s+/g, ' ').trim());
     const safeSummary = escapeMemoryBoundary(String(d.summary ?? '').replace(/\s+/g, ' ').trim());
     const line = `- [${safePeriod}] ${safeSummary}`;
     if (len + 1 + line.length + suffix.length > maxChars) break;
-    lines.push(line);
+    picked.push(line);
     len += 1 + line.length;
-    count++;
   }
-  return count > 0 ? `${lines.join('\n')}${suffix}` : '';
+  if (!picked.length) return '';
+  picked.reverse();
+  return `${[...prefixLines, ...picked].join('\n')}${suffix}`;
 }
 
-/** @param {import('./store.js').StewardStore} store @param {string} query @param {import('./types.js').RecallOptions & { scopes?: string[], maxChars?: number }} [options] */
-export function formatTurnRecall(store, query, options = {}) {
-  const { maxChars = 1800, topK = 3, ...rest } = options;
-  const { results } = recallMemories(store, query, { ...rest, topK });
+/**
+ * Pure formatter for already-recalled results (zero extra DB/hash passes).
+ * @param {import('./types.js').RecallResult[]} results
+ * @param {{ maxChars?: number }} [options]
+ */
+export function formatRecallResults(results, { maxChars = 1800 } = {}) {
+  const list = Array.isArray(results) ? results : [];
   const header = '[Steward Recall]';
   const prefixLines = [MEMORY_OPEN_TAG, MEMORY_TRUST_NOTICE, header];
   const prefix = prefixLines.join('\n');
   const suffix = `\n${MEMORY_CLOSE_TAG}`;
-  if (!results.length || maxChars < prefix.length + suffix.length) return { text: '', items: [] };
+  if (!list.length || maxChars < prefix.length + suffix.length) return { text: '', items: [] };
   const lines = [...prefixLines];
   /** @type {import('./types.js').RecallResult[]} */ const items = [];
   let len = prefix.length;
-  for (const r of results) {
+  for (const r of list) {
     const labelParts = [r.entry.kind];
     if (r.entry.locked) labelParts.push('locked');
     let warningSuffix = '';
@@ -366,6 +369,13 @@ export function formatTurnRecall(store, query, options = {}) {
     len += 1 + line.length;
   }
   return items.length ? { text: `${lines.join('\n')}${suffix}`, items } : { text: '', items: [] };
+}
+
+/** @param {import('./store.js').StewardStore} store @param {string} query @param {import('./types.js').RecallOptions & { scopes?: string[], maxChars?: number }} [options] */
+export function formatTurnRecall(store, query, options = {}) {
+  const { maxChars = 1800, topK = 3, ...rest } = options;
+  const { results } = recallMemories(store, query, { ...rest, topK });
+  return formatRecallResults(results, { maxChars });
 }
 
 /**
